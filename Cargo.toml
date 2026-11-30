@@ -8,7 +8,7 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 dirs = "6"
 bytes = "1"
 futures-util = "0.3"
@@ -50,7 +50,8 @@ tokio-stream = "0.1"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["auth", "fs"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+uuid = { version = "1", features = ["v4"] }
 webauthn-rs = { version = "0.6.2", default-features = false }
 x509-parser = { version = "0.16", features = ["verify"] }
 
