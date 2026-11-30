@@ -714,20 +714,33 @@ async fn serve_http(
                 let challenge_router = challenge_router.clone();
                 let guard = tracker.begin();
                 async move {
-                    let path = req.uri().path();
+                    let started = std::time::Instant::now();
+                    let trace = crate::logging::TraceContext::from_headers(req.headers());
+                    let request_id = uuid::Uuid::new_v4().to_string();
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_owned();
                     let is_setup = path == "/setup"
                         || path.starts_with("/setup/")
                         || path.starts_with("/console/assets/")
                         || path
                             .strip_prefix("/console/")
                             .is_some_and(|icon| crate::console::SETUP_ICONS.contains(&icon));
-                    let response = if is_challenge_path(path) {
+                    let response = if is_challenge_path(&path) {
                         serve_router(&challenge_router, req).await
                     } else if is_setup && requested_by_ip(&req) {
                         serve_router(&setup_router, req).await
                     } else {
                         redirect_to_https(&req)
                     };
+                    let response = crate::logging::finish_response(
+                        response,
+                        started,
+                        &trace,
+                        &request_id,
+                        &method,
+                        path,
+                        |body| body.boxed_unsync(),
+                    );
                     Ok::<_, Infallible>(tracked(response, guard))
                 }
             });
@@ -810,14 +823,40 @@ fn host_of(req: &Request<Incoming>) -> Option<String> {
 }
 
 async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> Response<ProxyBody> {
+    let started = std::time::Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let trace = crate::logging::TraceContext::from_headers(req.headers());
+    let request_id = uuid::Uuid::new_v4().to_string();
+
     let Some(host) = host_of(&req) else {
-        return bad_request("missing Host header");
+        return crate::logging::finish_response(
+            bad_request("missing Host header"),
+            started,
+            &trace,
+            &request_id,
+            &method,
+            path,
+            |body| body.boxed_unsync(),
+        );
     };
 
-    if is_challenge_path(req.uri().path()) {
-        return serve_router(&ctx.challenge_router, req).await;
+    if is_challenge_path(&path) {
+        let response = serve_router(&ctx.challenge_router, req).await;
+        return crate::logging::finish_response(
+            response,
+            started,
+            &trace,
+            &request_id,
+            &method,
+            path,
+            |body| body.boxed_unsync(),
+        );
     }
 
+    // The admin router applies `logging::http_request_middleware` itself so
+    // console and tailnet traffic is logged once with the same correlation
+    // headers as direct loopback API requests.
     if host == ctx.console_hostname || Some(&host) == ctx.legacy_console_hostname.as_ref() {
         return serve_router(&ctx.admin_router, req).await;
     }
@@ -841,34 +880,45 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> R
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    if let Some(redirect) = ctx.table.redirect_for(&host, path_and_query) {
+    let response = if let Some(redirect) = ctx.table.redirect_for(&host, path_and_query) {
         ctx.metrics.count_proxy_request(&host, false);
-        return redirect_to(&redirect);
-    }
+        redirect_to(&redirect)
+    } else {
+        // Only Hostnames the Platform published are counted as Application
+        // traffic: a scanner guessing names must not grow the map, and the
+        // admin hop is the console, not an Application.
+        match ctx.table.route_for(&host, &path) {
+            None => not_found(),
+            Some(RouteMatch { target: None, .. }) => {
+                ctx.metrics.count_proxy_request(&host, true);
+                service_unavailable()
+            }
+            Some(
+                route @ RouteMatch {
+                    target: Some(target),
+                    ..
+                },
+            ) => {
+                let response =
+                    proxy_to(&ctx.clients, req, &host, &target, peer_ip, &route, &trace).await;
+                // A `5xx` counts whichever side produced it: the Consumer asked
+                // for an Application and did not get one.
+                ctx.metrics
+                    .count_proxy_request(&host, response.status().is_server_error());
+                response
+            }
+        }
+    };
 
-    // Only Hostnames the Platform published are counted as Application
-    // traffic: a scanner guessing names must not grow the map, and the
-    // admin hop is the console, not an Application.
-    match ctx.table.route_for(&host, req.uri().path()) {
-        None => not_found(),
-        Some(RouteMatch { target: None, .. }) => {
-            ctx.metrics.count_proxy_request(&host, true);
-            service_unavailable()
-        }
-        Some(
-            route @ RouteMatch {
-                target: Some(target),
-                ..
-            },
-        ) => {
-            let response = proxy_to(&ctx.clients, req, &host, &target, peer_ip, &route).await;
-            // A `5xx` counts whichever side produced it: the Consumer asked
-            // for an Application and did not get one.
-            ctx.metrics
-                .count_proxy_request(&host, response.status().is_server_error());
-            response
-        }
-    }
+    crate::logging::finish_response(
+        response,
+        started,
+        &trace,
+        &request_id,
+        &method,
+        path,
+        |body| body.boxed_unsync(),
+    )
 }
 
 async fn serve_router(router: &Router, req: Request<Incoming>) -> Response<ProxyBody> {
@@ -913,6 +963,7 @@ async fn proxy_to(
     target: &Upstream,
     peer_ip: IpAddr,
     route: &RouteMatch,
+    trace: &crate::logging::TraceContext,
 ) -> Response<ProxyBody> {
     let is_upgrade = req
         .headers()
@@ -943,6 +994,7 @@ async fn proxy_to(
     if let Ok(value) = HeaderValue::from_str(&peer_ip.to_string()) {
         parts.headers.insert("x-forwarded-for", value);
     }
+    crate::logging::set_traceparent_header(&mut parts.headers, trace);
 
     // An HTTP/2 request carries its Hostname as `:authority` and has no
     // `Host` header at all. Downgrading it to HTTP/1.1 without putting one
@@ -1438,6 +1490,7 @@ mod integration {
                     "x-forwarded-proto",
                     "x-forwarded-host",
                     "connection",
+                    "traceparent",
                 ] {
                     if let Some(value) = req.headers().get(name) {
                         lines.push_str(&format!("{name}={}\n", value.to_str().unwrap_or("")));
@@ -3099,5 +3152,47 @@ mod integration {
         ws.send(Message::text("hello")).await.unwrap();
         let echoed = ws.next().await.unwrap().unwrap();
         assert_eq!(echoed.into_text().unwrap().as_str(), "hello");
+    }
+
+    #[tokio::test]
+    async fn proxy_propagates_traceparent_and_echoes_correlation_headers() {
+        let backend = spawn_backend().await;
+        let table = RouteTable::new();
+        table.publish("app", &["blog.home.lan".into()], Some(backend));
+        let (https_addr, _, cert, _) = spawn_proxy(Router::new(), table).await;
+
+        let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (status, headers, body) = request(
+            https_addr,
+            client_config(cert),
+            "blog.home.lan",
+            "/reflect",
+            &[("traceparent", incoming)],
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let echoed = headers
+            .get(&crate::logging::TRACEPARENT_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("traceparent response header");
+        let (trace_id, flags) =
+            crate::logging::parse_traceparent(echoed).expect("valid echoed traceparent");
+        assert_eq!(trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(flags, "01");
+        assert_ne!(echoed, incoming);
+
+        let request_id = headers
+            .get(&crate::logging::REQUEST_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id response header");
+        assert!(uuid::Uuid::parse_str(request_id).is_ok());
+
+        let reflected = String::from_utf8(body).unwrap();
+        assert!(
+            reflected.contains(&format!("traceparent={echoed}\n")),
+            "upstream must receive propagated traceparent: {reflected}"
+        );
     }
 }

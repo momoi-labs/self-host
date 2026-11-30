@@ -42,6 +42,7 @@ pub mod file_store;
 pub mod host;
 pub mod host_addresses;
 pub mod host_dns;
+pub mod logging;
 pub mod mcp;
 pub mod metrics;
 pub mod native;
@@ -465,7 +466,8 @@ fn build_platform_with_native<S: StateStore>(
         .merge(account_routes)
         .merge(public_ca_router(tls::ca_cert_path()))
         .merge(source_callback_router(source::private_root()))
-        .merge(api_routes);
+        .merge(api_routes)
+        .layer(middleware::from_fn(logging::http_request_middleware));
     (router, state)
 }
 

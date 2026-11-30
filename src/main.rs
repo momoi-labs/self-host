@@ -8,9 +8,9 @@ use self_host::config::CliConfig;
 use self_host::docker::{CliDocker, DockerRuntime};
 use self_host::error::ErrorReport;
 use self_host::file_store::{self, FileStateStore};
+use self_host::logging::{LOG_FORMAT_ENV, LogFormat, LogOutput};
 use self_host::store::StateStore;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
 
 mod cli;
 
@@ -22,6 +22,15 @@ struct Cli {
     /// on this Platform, or set SELF_HOST_DATA_DIR
     #[arg(short = 'D', long, global = true, value_name = "DIR")]
     data_dir: Option<std::path::PathBuf>,
+    /// Output format for Platform logs (`json` or `pretty`), or set SELF_HOST_LOG_FORMAT
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = LogFormat::Json,
+        env = LOG_FORMAT_ENV
+    )]
+    log_format: LogFormat,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -327,16 +336,9 @@ async fn main() {
     // uninstall prints its own progress; the runtimes it drives would
     // otherwise interleave their daemon log lines with it. RUST_LOG still
     // wins.
-    let level = if matches!(cli.command, Some(Command::Uninstall { .. })) {
-        "warn"
-    } else {
-        "info"
-    };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level)),
-        )
-        .init();
+    let level = default_log_level(cli.command.as_ref());
+    let output = log_output_for(cli.command.as_ref());
+    self_host::logging::init_logging(cli.log_format, level, output);
     if let Some(dir) = cli
         .data_dir
         .clone()
@@ -504,6 +506,21 @@ async fn main() {
         None => {
             run_server(self_host::metrics::Window::default(), false, None, None).await;
         }
+    }
+}
+
+fn default_log_level(command: Option<&Command>) -> &'static str {
+    if matches!(command, Some(Command::Uninstall { .. })) {
+        "warn"
+    } else {
+        "info"
+    }
+}
+
+fn log_output_for(command: Option<&Command>) -> LogOutput {
+    match command {
+        None | Some(Command::Serve { .. }) => LogOutput::Stdout,
+        Some(_) => LogOutput::Stderr,
     }
 }
 
@@ -2453,5 +2470,50 @@ mod tests {
 
         assert_eq!(config.api_base_url, "https://console.home.lan");
         assert_eq!(config.api_key, "secret");
+    }
+
+    #[test]
+    fn log_format_defaults_to_json_and_accepts_global_flag() {
+        let default_cli = Cli::try_parse_from(["self-host"]).unwrap();
+        assert_eq!(default_cli.log_format, LogFormat::Json);
+        assert_eq!(
+            log_output_for(default_cli.command.as_ref()),
+            LogOutput::Stdout
+        );
+        assert_eq!(default_log_level(default_cli.command.as_ref()), "info");
+
+        for args in [
+            &["self-host", "--log-format=pretty", "serve"][..],
+            &["self-host", "serve", "--log-format", "pretty"][..],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.log_format, LogFormat::Pretty);
+            assert_eq!(log_output_for(cli.command.as_ref()), LogOutput::Stdout);
+            assert_eq!(default_log_level(cli.command.as_ref()), "info");
+        }
+
+        let uninstall = Cli::try_parse_from(["self-host", "uninstall", "--force"]).unwrap();
+        assert_eq!(
+            log_output_for(uninstall.command.as_ref()),
+            LogOutput::Stderr
+        );
+        assert_eq!(default_log_level(uninstall.command.as_ref()), "warn");
+
+        let apps_list = Cli::try_parse_from(["self-host", "apps", "list"]).unwrap();
+        assert_eq!(
+            log_output_for(apps_list.command.as_ref()),
+            LogOutput::Stderr
+        );
+        assert_eq!(default_log_level(apps_list.command.as_ref()), "info");
+
+        assert!(Cli::try_parse_from(["self-host", "--log-format=xml"]).is_err());
+
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "log_format")
+            .expect("log_format argument");
+        assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(LOG_FORMAT_ENV)));
     }
 }
