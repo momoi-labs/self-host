@@ -1745,3 +1745,6 @@ fn dns_settings_keep_the_token_replace_the_zone_and_never_show_the_token() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[path = "certificates/renewal_tests.rs"]
+mod renewal;

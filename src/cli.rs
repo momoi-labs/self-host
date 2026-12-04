@@ -3,6 +3,7 @@
 //! API, the way the console does.
 
 pub mod backups;
+pub mod certificates;
 pub mod databases;
 pub mod routes;
 pub mod vms;

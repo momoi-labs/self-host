@@ -155,6 +155,11 @@ enum Command {
         #[command(subcommand)]
         command: cli::routes::RoutesCommand,
     },
+    /// Rotate the LAN certificates and renew public ones
+    Certificates {
+        #[command(subcommand)]
+        command: cli::certificates::CertificatesCommand,
+    },
     /// Manage Virtual machines
     Vms {
         #[command(subcommand)]
@@ -407,6 +412,12 @@ async fn main() {
         }
         Some(Command::Apps { command }) => {
             if let Err(e) = run_apps_command(command).await {
+                eprintln!("Error: {e:?}");
+                std::process::exit(1);
+            }
+        }
+        Some(Command::Certificates { command }) => {
+            if let Err(e) = cli::certificates::run(command).await {
                 eprintln!("Error: {e:?}");
                 std::process::exit(1);
             }

@@ -65,7 +65,13 @@ fn write_private_key(path: &Path, pem: &str) -> Result<(), TlsError> {
         .open(path)
         .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))?;
     std::io::Write::write_all(&mut file, pem.as_bytes())
+        .and_then(|()| file.sync_all())
         .map_err(|e| TlsError::ConfigWrite(format!("write {}: {e}", path.display())))
+}
+
+fn generate_key(what: &str) -> Result<KeyPair, TlsError> {
+    KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .map_err(|e| TlsError::CertGenerationFailed(format!("generate {what} key: {e}")))
 }
 
 fn parse_certificate(path: &Path) -> Result<CertificateParams, TlsError> {
@@ -187,7 +193,7 @@ pub fn generate_certificates(dns_suffix: &str) -> Result<(), TlsError> {
     generate_certificates_in(&certs_dir(), dns_suffix)
 }
 
-fn generate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+pub fn generate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| TlsError::ConfigWrite(format!("create certs directory: {e}")))?;
 
@@ -213,8 +219,7 @@ fn generate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError
     let now = OffsetDateTime::now_utc();
     let ten_years = Duration::days(365 * 10);
 
-    let ca_key = KeyPair::generate()
-        .map_err(|e| TlsError::CertGenerationFailed(format!("generate CA key: {e}")))?;
+    let ca_key = generate_key("CA")?;
 
     let mut ca_params = CertificateParams::default();
     let mut ca_dn = DistinguishedName::new();
@@ -280,21 +285,134 @@ fn write_leaf(
     cert_params.not_after = now + ten_years;
     cert_params.use_authority_key_identifier_extension = true;
 
-    let cert_key = KeyPair::generate()
-        .map_err(|e| TlsError::CertGenerationFailed(format!("generate cert key: {e}")))?;
+    let cert_key = generate_key("cert")?;
     let cert_obj = cert_params
         .signed_by(&cert_key, ca_cert, ca_key)
         .map_err(|e| TlsError::CertGenerationFailed(format!("sign cert: {e}")))?;
 
-    let staged = dir.join("key.pem.new");
-    let _ = std::fs::remove_file(&staged);
-    write_private_key(&staged, &cert_key.serialize_pem())?;
-    std::fs::write(&cert, cert_obj.pem())
-        .map_err(|e| TlsError::ConfigWrite(format!("write cert: {e}")))?;
-    std::fs::rename(&staged, &key)
-        .map_err(|e| TlsError::ConfigWrite(format!("move {}: {e}", key.display())))?;
+    let staged_key = dir.join("key.pem.new");
+    let staged_cert = dir.join("cert.pem.new");
+    let _ = std::fs::remove_file(&staged_key);
+    let _ = std::fs::remove_file(&staged_cert);
+    write_private_key(&staged_key, &cert_key.serialize_pem())?;
+    write_synced(&staged_cert, &cert_obj.pem())?;
+    for (staged, target) in [(&staged_key, &key), (&staged_cert, &cert)] {
+        std::fs::rename(staged, target)
+            .map_err(|e| TlsError::ConfigWrite(format!("move {}: {e}", target.display())))?;
+    }
+    sync_dir(dir)
+}
 
-    Ok(())
+fn write_synced(path: &Path, contents: &str) -> Result<(), TlsError> {
+    let mut file = std::fs::File::create(path)
+        .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))?;
+    std::io::Write::write_all(&mut file, contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| TlsError::ConfigWrite(format!("write {}: {e}", path.display())))
+}
+
+fn sync_dir(dir: &Path) -> Result<(), TlsError> {
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| TlsError::ConfigWrite(format!("sync {}: {e}", dir.display())))
+}
+
+const LAN_FILES: [&str; 4] = ["ca.pem", "ca-key.pem", "cert.pem", "key.pem"];
+
+#[derive(Debug)]
+pub struct LanRotation {
+    pub old_ca_fingerprint: String,
+    pub new_ca_fingerprint: String,
+    pub backup: PathBuf,
+}
+
+pub fn ca_sha256_fingerprint_in(dir: &Path) -> Result<String, TlsError> {
+    let ca = std::fs::read(dir.join("ca.pem"))
+        .map_err(|e| TlsError::ExistingCertificates(format!("cannot read ca.pem: {e}")))?;
+    ca_sha256_fingerprint_from_pem(&ca)
+}
+
+pub fn rotate_lan_in(
+    dir: &Path,
+    dns_suffix: &str,
+    include_ca: bool,
+) -> Result<LanRotation, TlsError> {
+    validate_certificates_in(dir, dns_suffix)?;
+    let old_ca_fingerprint = ca_sha256_fingerprint_in(dir)?;
+    let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let backup = sibling(dir, &format!("before-rotation-{stamp}"))?;
+    create_private_dir(&backup)?;
+    copy_lan_files(dir, &backup)?;
+    if include_ca {
+        let staging = sibling(dir, &format!("rotation-staging-{stamp}"))?;
+        create_private_dir(&staging)?;
+        let staged = generate_certificates_in(&staging, dns_suffix)
+            .and_then(|()| validate_certificates_in(&staging, dns_suffix));
+        if let Err(error) = staged {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        let replaced = replace_lan_files(&staging, dir)
+            .and_then(|()| validate_certificates_in(dir, dns_suffix));
+        let _ = std::fs::remove_dir_all(&staging);
+        if let Err(error) = replaced {
+            copy_lan_files(&backup, dir)?;
+            return Err(error);
+        }
+    } else if let Err(error) = reissue_leaf_in(dir, dns_suffix) {
+        copy_lan_files(&backup, dir)?;
+        return Err(error);
+    }
+    Ok(LanRotation {
+        old_ca_fingerprint,
+        new_ca_fingerprint: ca_sha256_fingerprint_in(dir)?,
+        backup,
+    })
+}
+
+fn sibling(dir: &Path, suffix: &str) -> Result<PathBuf, TlsError> {
+    let name = dir
+        .file_name()
+        .ok_or_else(|| TlsError::ConfigWrite(format!("{} has no name", dir.display())))?
+        .to_string_lossy();
+    Ok(dir.with_file_name(format!("{name}.{suffix}")))
+}
+
+fn create_private_dir(path: &Path) -> Result<(), TlsError> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))
+}
+
+fn copy_lan_files(from: &Path, to: &Path) -> Result<(), TlsError> {
+    for name in LAN_FILES {
+        let staged = to.join(format!("{name}.new"));
+        let _ = std::fs::remove_file(&staged);
+        let contents = std::fs::read_to_string(from.join(name))
+            .map_err(|e| TlsError::ConfigWrite(format!("read {name}: {e}")))?;
+        if name.ends_with("key.pem") {
+            write_private_key(&staged, &contents)?;
+        } else {
+            write_synced(&staged, &contents)?;
+        }
+        std::fs::rename(&staged, to.join(name))
+            .map_err(|e| TlsError::ConfigWrite(format!("move {name}: {e}")))?;
+    }
+    sync_dir(to)
+}
+
+fn replace_lan_files(from: &Path, to: &Path) -> Result<(), TlsError> {
+    for name in LAN_FILES {
+        std::fs::rename(from.join(name), to.join(name))
+            .map_err(|e| TlsError::ConfigWrite(format!("move {name}: {e}")))?;
+    }
+    sync_dir(to)
 }
 
 pub fn ca_sha256_fingerprint() -> Result<String, TlsError> {
@@ -411,6 +529,190 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn curve(path: &Path) -> String {
+        let der = certificate_der(path).unwrap();
+        let (_, certificate) = parse_x509_certificate(&der).unwrap();
+        certificate
+            .public_key()
+            .algorithm
+            .parameters
+            .as_ref()
+            .unwrap()
+            .as_oid()
+            .unwrap()
+            .to_id_string()
+    }
+
+    const P384: &str = "1.3.132.0.34";
+    const P256: &str = "1.2.840.10045.3.1.7";
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("self-host-tls-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn write_p256_set(dir: &Path, dns_suffix: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Self-Host LAN CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut leaf_params =
+            CertificateParams::new(vec![format!("*.{dns_suffix}"), dns_suffix.into()]).unwrap();
+        leaf_params.use_authority_key_identifier_extension = true;
+        let leaf = leaf_params.signed_by(&leaf_key, &ca, &ca_key).unwrap();
+        std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
+        std::fs::write(dir.join("ca-key.pem"), ca_key.serialize_pem()).unwrap();
+        std::fs::write(dir.join("cert.pem"), leaf.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), leaf_key.serialize_pem()).unwrap();
+    }
+
+    fn read_set(dir: &Path) -> Vec<Vec<u8>> {
+        LAN_FILES
+            .iter()
+            .map(|name| std::fs::read(dir.join(name)).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn fresh_generation_uses_p384_for_the_ca_and_the_leaf() {
+        let dir = fresh_dir("p384");
+        generate_certificates_in(&dir, "home.lan").unwrap();
+        validate_certificates_in(&dir, "home.lan").unwrap();
+        let curves = [curve(&dir.join("ca.pem")), curve(&dir.join("cert.pem"))];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(curves, [P384, P384]);
+    }
+
+    #[test]
+    fn a_p256_set_still_validates_and_reissues_a_p384_leaf_under_the_same_ca() {
+        let dir = fresh_dir("p256");
+        write_p256_set(&dir, "home.lan");
+        validate_certificates_in(&dir, "home.lan").unwrap();
+        generate_certificates_in(&dir, "home.lan").unwrap();
+        let ca = ca_sha256_fingerprint_in(&dir).unwrap();
+
+        reissue_leaf_in(&dir, "home.lan").unwrap();
+
+        let curves = [curve(&dir.join("ca.pem")), curve(&dir.join("cert.pem"))];
+        let after = ca_sha256_fingerprint_in(&dir).unwrap();
+        let leftovers = ["cert.pem.new", "key.pem.new"].map(|name| dir.join(name).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(curves, [P256, P384]);
+        assert_eq!(ca, after);
+        assert_eq!(leftovers, [false, false]);
+    }
+
+    #[test]
+    fn leaf_rotation_keeps_the_ca_and_backs_up_the_previous_set() {
+        let dir = fresh_dir("rotate-leaf");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        let rotation = rotate_lan_in(&dir, "home.lan", false).unwrap();
+
+        let backed_up = read_set(&rotation.backup);
+        let curves = [curve(&dir.join("ca.pem")), curve(&dir.join("cert.pem"))];
+        #[cfg(unix)]
+        let modes = [
+            mode(&rotation.backup),
+            mode(&rotation.backup.join("ca-key.pem")),
+            mode(&rotation.backup.join("key.pem")),
+        ];
+        validate_certificates_in(&rotation.backup, "home.lan").unwrap();
+        validate_certificates_in(&dir, "home.lan").unwrap();
+        let after = read_set(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&rotation.backup).unwrap();
+        assert_eq!(backed_up, before);
+        assert_eq!(rotation.old_ca_fingerprint, rotation.new_ca_fingerprint);
+        assert_eq!(curves, [P256, P384]);
+        assert_eq!(after[..2], before[..2]);
+        assert_ne!(after[2], before[2]);
+        #[cfg(unix)]
+        assert_eq!(modes, [0o700, 0o600, 0o600]);
+    }
+
+    #[test]
+    fn ca_rotation_replaces_the_ca_and_backs_up_the_previous_set() {
+        let dir = fresh_dir("rotate-ca");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        let rotation = rotate_lan_in(&dir, "home.lan", true).unwrap();
+
+        let backed_up = read_set(&rotation.backup);
+        validate_certificates_in(&rotation.backup, "home.lan").unwrap();
+        validate_certificates_in(&dir, "home.lan").unwrap();
+        let curves = [curve(&dir.join("ca.pem")), curve(&dir.join("cert.pem"))];
+        #[cfg(unix)]
+        let modes = [
+            mode(&rotation.backup),
+            mode(&rotation.backup.join("ca-key.pem")),
+            mode(&rotation.backup.join("key.pem")),
+            mode(&dir.join("ca-key.pem")),
+            mode(&dir.join("key.pem")),
+        ];
+        let staging_left = std::fs::read_dir(dir.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("self-host-tls-rotate-ca-")
+                    && entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains("rotation-staging")
+            });
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&rotation.backup).unwrap();
+        assert_eq!(backed_up, before);
+        assert_ne!(rotation.old_ca_fingerprint, rotation.new_ca_fingerprint);
+        assert_eq!(
+            rotation.old_ca_fingerprint,
+            ca_sha256_fingerprint_from_pem(&before[0]).unwrap()
+        );
+        assert_eq!(curves, [P384, P384]);
+        assert!(!staging_left);
+        #[cfg(unix)]
+        assert_eq!(modes, [0o700, 0o600, 0o600, 0o600, 0o600]);
+    }
+
+    #[test]
+    fn rotation_refuses_an_inconsistent_set_and_writes_nothing() {
+        let dir = fresh_dir("rotate-broken");
+        write_p256_set(&dir, "home.lan");
+        std::fs::remove_file(dir.join("key.pem")).unwrap();
+        let before: Vec<_> = ["ca.pem", "ca-key.pem", "cert.pem"]
+            .map(|name| std::fs::read(dir.join(name)).unwrap())
+            .into();
+
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+
+        let after: Vec<_> = ["ca.pem", "ca-key.pem", "cert.pem"]
+            .map(|name| std::fs::read(dir.join(name)).unwrap())
+            .into();
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.to_string().contains("found 3 of 4"), "{error}");
+        assert_eq!(before, after);
+        assert_eq!(entries, 3);
     }
 
     #[test]
