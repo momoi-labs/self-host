@@ -220,7 +220,7 @@ pub(crate) fn refused(what: &str, error: impl std::fmt::Display) -> Error {
 impl Bucket {
     fn open_with(storage: &BackupStorage, retry: RetryConfig) -> Result<Self, Error> {
         // The binary's TLS provider; another module may have installed it.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut builder = AmazonS3Builder::new()
             .with_region(&storage.region)
             .with_bucket_name(&storage.bucket)

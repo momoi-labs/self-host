@@ -118,6 +118,7 @@ impl Fixture {
         let api_server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Self {
             root,
             repo,

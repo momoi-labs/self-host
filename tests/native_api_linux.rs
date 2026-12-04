@@ -99,6 +99,7 @@ impl Fixture {
             .store_state("dns_suffix", "fixture.invalid")
             .await
             .unwrap();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut fixture = Self {
             root,
             cgroup,

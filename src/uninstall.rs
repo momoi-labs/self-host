@@ -734,7 +734,7 @@ fn container_image_ids() -> Result<BTreeSet<String>> {
 fn untrust_ca(der: &[u8]) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, der);
         let sha1: String = digest
             .as_ref()
             .iter()

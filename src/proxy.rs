@@ -1115,7 +1115,7 @@ fn bad_request(message: &'static str) -> Response<ProxyBody> {
 }
 
 fn load_tls_config(cert_path: &Path, key_path: &Path) -> anyhow::Result<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
@@ -1401,7 +1401,7 @@ mod integration {
         trusted: rustls::pki_types::CertificateDer<'static>,
         protocol: &[u8],
     ) -> Arc<rustls::ClientConfig> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(trusted).unwrap();
         let mut config = rustls::ClientConfig::builder()
@@ -2951,7 +2951,7 @@ mod integration {
     }
 
     async fn spawn_tls_backend() -> (SocketAddr, Fingerprint) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified =
             rcgen::generate_simple_self_signed(vec!["unifi.local".to_string()]).unwrap();
         let der = certified.cert.der().clone();
@@ -3073,7 +3073,7 @@ mod integration {
 
     async fn spawn_websocket_backend() -> (SocketAddr, Fingerprint) {
         use futures_util::{SinkExt, StreamExt};
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let certified =
             rcgen::generate_simple_self_signed(vec!["unifi.local".to_string()]).unwrap();
         let der = certified.cert.der().clone();
@@ -3194,5 +3194,77 @@ mod integration {
             reflected.contains(&format!("traceparent={echoed}\n")),
             "upstream must receive propagated traceparent: {reflected}"
         );
+    }
+
+    async fn negotiate(
+        server: Arc<rustls::ServerConfig>,
+        client: rustls::ClientConfig,
+    ) -> (rustls::ProtocolVersion, rustls::NamedGroup) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let server = tokio::spawn(async move { acceptor.accept(server_io).await.unwrap() });
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("localhost").unwrap(), client_io)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let (_, connection) = stream.get_ref();
+        (
+            connection.protocol_version().unwrap(),
+            connection.negotiated_key_exchange_group().unwrap().name(),
+        )
+    }
+
+    #[tokio::test]
+    async fn tls_prefers_post_quantum_and_keeps_classical_and_tls12_clients() {
+        let dir = std::env::temp_dir().join(format!(
+            "self-host-proxy-kx-{}-{}",
+            std::process::id(),
+            PORT_HINT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trusted = generate_test_cert(&dir);
+        let server =
+            Arc::new(load_tls_config(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(trusted).unwrap();
+        let roots = Arc::new(roots);
+        let client = |provider: rustls::crypto::CryptoProvider,
+                      versions: &[&'static rustls::SupportedProtocolVersion]| {
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth()
+        };
+        let classical = || rustls::crypto::CryptoProvider {
+            kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+
+        let post_quantum = client(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            negotiate(server.clone(), post_quantum).await,
+            (
+                rustls::ProtocolVersion::TLSv1_3,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+        assert_eq!(
+            negotiate(
+                server.clone(),
+                client(classical(), &[&rustls::version::TLS13])
+            )
+            .await,
+            (rustls::ProtocolVersion::TLSv1_3, rustls::NamedGroup::X25519)
+        );
+        assert_eq!(
+            negotiate(server, client(classical(), &[&rustls::version::TLS12])).await,
+            (rustls::ProtocolVersion::TLSv1_2, rustls::NamedGroup::X25519)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

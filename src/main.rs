@@ -331,6 +331,7 @@ fn chain_from(report: ErrorReport) -> anyhow::Error {
 
 #[tokio::main]
 async fn main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cli = Cli::parse();
 
     // uninstall prints its own progress; the runtimes it drives would

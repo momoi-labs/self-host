@@ -596,6 +596,7 @@ struct Client {
 }
 impl Client {
     fn new() -> Result<Self, SourceError> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -810,8 +811,8 @@ fn jwt(config: &GithubConfig) -> Result<String, SourceError> {
     let key = pem::parse(&config.private_key)
         .map_err(|_| invalid("GitHub App signing key is invalid"))?;
     let pair = match key.tag() {
-        "RSA PRIVATE KEY" => ring::signature::RsaKeyPair::from_der(key.contents()),
-        "PRIVATE KEY" => ring::signature::RsaKeyPair::from_pkcs8(key.contents()),
+        "RSA PRIVATE KEY" => aws_lc_rs::signature::RsaKeyPair::from_der(key.contents()),
+        "PRIVATE KEY" => aws_lc_rs::signature::RsaKeyPair::from_pkcs8(key.contents()),
         _ => return Err(invalid("GitHub App signing key is invalid")),
     }
     .map_err(|_| invalid("GitHub App signing key is invalid"))?;
@@ -823,10 +824,10 @@ fn jwt(config: &GithubConfig) -> Result<String, SourceError> {
         .map_err(|_| invalid("GitHub App signing failed"))?,
     );
     let input = format!("{header}.{claims}");
-    let mut signature = vec![0; pair.public().modulus_len()];
+    let mut signature = vec![0; pair.public_modulus_len()];
     pair.sign(
-        &ring::signature::RSA_PKCS1_SHA256,
-        &ring::rand::SystemRandom::new(),
+        &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+        &aws_lc_rs::rand::SystemRandom::new(),
         input.as_bytes(),
         &mut signature,
     )

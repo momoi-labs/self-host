@@ -21,6 +21,7 @@ pub struct Desec {
 
 impl Desec {
     pub fn new(config: &DnsConfig) -> anyhow::Result<Self> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Ok(Self {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(20))

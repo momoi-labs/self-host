@@ -62,8 +62,10 @@ prevents GoReleaser from reading the supplied notes.
 ## Release outputs
 
 The Release workflow builds four targets in parallel, each on its own runner.
-Each job builds the console and one Rust binary. Apple targets use macOS;
-Linux targets use Ubuntu with Zig and also build the private s6 tools. A final
+Each job builds the console and one Rust binary natively. Apple targets use
+macOS; Linux targets use an Ubuntu 24.04 runner of the matching architecture,
+because `aws-lc-sys` does not cross-compile reliably with Zig. Linux jobs keep
+Zig only to build the private s6 tools. A final
 job downloads those artifacts and runs GoReleaser to package and publish them
 without compiling again.
 

@@ -436,8 +436,8 @@ fn existing_installation_option_is_only_supported_by_github() {
 fn verify_jwt(signed: &str, public_key: &[u8]) {
     let parts: Vec<_> = signed.split('.').collect();
     assert_eq!(parts.len(), 3);
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+    aws_lc_rs::signature::UnparsedPublicKey::new(
+        &aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256,
         public_key,
     )
     .verify(
