@@ -481,7 +481,10 @@ pub fn rotate_lan_in(
     if let Err(failure) = create_rotation_marker(&marker, &backup, parent) {
         let _ = std::fs::remove_dir_all(&staging);
         let error = match failure {
-            MarkerFailure::Exists => unfinished_rotation(dir, &marker),
+            MarkerFailure::Exists => {
+                let _ = std::fs::remove_dir_all(&backup);
+                return Err(unfinished_rotation(dir, &marker));
+            }
             MarkerFailure::NotCreated(error) => error,
             MarkerFailure::Partial(error) => {
                 if let Err(unmark) =
