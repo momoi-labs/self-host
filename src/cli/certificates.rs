@@ -69,7 +69,7 @@ async fn rotate_lan(
         .get_state("dns_suffix")
         .await?
         .context("the Platform is not initialized; run 'self-host init'")?;
-    tls::validate_certificates_for_serve_in(certs, &suffix)?;
+    tls::check_certificates_for_serve_in(certs, &suffix)?;
     let current = tls::ca_sha256_fingerprint_in(certs)?;
     println!("Rotate the LAN certificates in {}:", certs.display());
     println!("  cert.pem, key.pem: new P-384 certificate for *.{suffix} and {suffix}");
@@ -243,6 +243,41 @@ mod tests {
             format!("{missing:#}").contains("found 3 of 4"),
             "{missing:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dry_run_leaves_permissions_alone_and_refuses_an_unfinished_rotation() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = Host::new("dry-run-modes").await;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(&host.certs, 0o755);
+        set(&host.certs.join("ca-key.pem"), 0o644);
+        set(&host.certs.join("key.pem"), 0o644);
+
+        rotate_lan(&host.state, &host.certs, true, true)
+            .await
+            .unwrap();
+        let modes = (
+            mode(&host.certs),
+            mode(&host.certs.join("ca-key.pem")),
+            mode(&host.certs.join("key.pem")),
+        );
+        let marker = host.root.join("certs.rotation-in-progress");
+        std::fs::write(&marker, "").unwrap();
+        let marked = rotate_lan(&host.state, &host.certs, true, true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(modes, (0o755, 0o644, 0o644));
+        assert!(
+            format!("{marked:#}").contains("did not finish"),
+            "{marked:#}"
+        );
+        assert_eq!(mode(&host.certs), 0o755);
     }
 
     #[tokio::test]

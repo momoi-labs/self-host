@@ -53,7 +53,7 @@ pub fn ca_key_path() -> PathBuf {
     certs_dir().join("ca-key.pem")
 }
 
-fn write_private_key(path: &Path, pem: &str) -> Result<(), TlsError> {
+fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -61,12 +61,19 @@ fn write_private_key(path: &Path, pem: &str) -> Result<(), TlsError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))?;
-    std::io::Write::write_all(&mut file, pem.as_bytes())
+    options.open(path)
+}
+
+fn write_all_synced(file: &mut std::fs::File, path: &Path, contents: &str) -> Result<(), TlsError> {
+    std::io::Write::write_all(file, contents.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| TlsError::ConfigWrite(format!("write {}: {e}", path.display())))
+}
+
+fn write_private_key(path: &Path, pem: &str) -> Result<(), TlsError> {
+    let mut file = create_private_file(path)
+        .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))?;
+    write_all_synced(&mut file, path, pem)
 }
 
 fn generate_key(what: &str) -> Result<KeyPair, TlsError> {
@@ -180,6 +187,11 @@ fn reject_symlinks(dir: &Path) -> Result<(), TlsError> {
 }
 
 fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+    check_certificates_in(dir, dns_suffix)?;
+    secure_certificates_in(dir)
+}
+
+fn check_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
     reject_symlinks(dir)?;
     let ca_cert = dir.join("ca.pem");
     let ca_key = dir.join("ca-key.pem");
@@ -230,13 +242,15 @@ fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError
         .verify_signature(Some(ca_x509.public_key()))
         .map_err(|e| inconsistent(dir, format!("cert.pem was not signed by ca.pem: {e}"), ""))?;
     validate_key_matches_certificate(dir, &ca_key, ca_x509.public_key().raw)?;
-    validate_key_matches_certificate(dir, &key, leaf_x509.public_key().raw)?;
+    validate_key_matches_certificate(dir, &key, leaf_x509.public_key().raw)
+}
 
+fn secure_certificates_in(dir: &Path) -> Result<(), TlsError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for path in [&ca_key, &key] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        for path in [dir.join("ca-key.pem"), dir.join("key.pem")] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| TlsError::ConfigWrite(format!("secure {}: {e}", path.display())))?;
         }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
@@ -263,13 +277,18 @@ fn unfinished_rotation(dir: &Path, marker: &Path) -> TlsError {
     ))
 }
 
-pub fn validate_certificates_for_serve_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+pub fn check_certificates_for_serve_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
     reject_symlinks(dir)?;
     let marker = sibling(dir, ROTATION_MARKER)?;
     if std::fs::symlink_metadata(&marker).is_ok() {
         return Err(unfinished_rotation(dir, &marker));
     }
-    validate_certificates_in(dir, dns_suffix)
+    check_certificates_in(dir, dns_suffix)
+}
+
+pub fn validate_certificates_for_serve_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+    check_certificates_for_serve_in(dir, dns_suffix)?;
+    secure_certificates_in(dir)
 }
 
 pub fn validate_certificates_for_serve(dns_suffix: &str) -> Result<(), TlsError> {
@@ -397,9 +416,7 @@ fn write_leaf(
 fn write_synced(path: &Path, contents: &str) -> Result<(), TlsError> {
     let mut file = std::fs::File::create(path)
         .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", path.display())))?;
-    std::io::Write::write_all(&mut file, contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|e| TlsError::ConfigWrite(format!("write {}: {e}", path.display())))
+    write_all_synced(&mut file, path, contents)
 }
 
 fn sync_dir(dir: &Path) -> Result<(), TlsError> {
@@ -451,6 +468,7 @@ pub fn rotate_lan_in(
     };
     if let Err(error) = staged {
         let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&backup);
         return Err(error);
     }
 
@@ -460,12 +478,29 @@ pub fn rotate_lan_in(
         let _ = std::fs::remove_dir_all(&backup);
         return Err(unfinished_rotation(dir, &marker));
     }
-    if let Err(error) = write_private_key(&marker, &format!("{}\n", backup.display())) {
+    if let Err(failure) = create_rotation_marker(&marker, &backup, parent) {
         let _ = std::fs::remove_dir_all(&staging);
+        let error = match failure {
+            MarkerFailure::Exists => unfinished_rotation(dir, &marker),
+            MarkerFailure::NotCreated(error) => error,
+            MarkerFailure::Partial(error) => {
+                if let Err(unmark) =
+                    failpoint("unmark").and_then(|()| clear_marker(&marker, parent))
+                {
+                    return Err(TlsError::ConfigWrite(format!(
+                        "{error}; removing the partial {} also failed: {unmark}; the certificates in {} were not changed and the previous set is still in {}; remove {} before starting the Platform",
+                        marker.display(),
+                        dir.display(),
+                        backup.display(),
+                        marker.display()
+                    )));
+                }
+                error
+            }
+        };
         let _ = std::fs::remove_dir_all(&backup);
         return Err(error);
     }
-    sync_dir(parent)?;
     let replaced =
         replace_lan_files(&staging, dir).and_then(|()| validate_certificates_in(dir, dns_suffix));
     let _ = std::fs::remove_dir_all(&staging);
@@ -495,6 +530,30 @@ pub fn rotate_lan_in(
         new_ca_fingerprint,
         backup,
     })
+}
+
+enum MarkerFailure {
+    Exists,
+    NotCreated(TlsError),
+    Partial(TlsError),
+}
+
+fn create_rotation_marker(
+    marker: &Path,
+    backup: &Path,
+    parent: &Path,
+) -> Result<(), MarkerFailure> {
+    let mut file = create_private_file(marker).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => MarkerFailure::Exists,
+        _ => MarkerFailure::NotCreated(TlsError::ConfigWrite(format!(
+            "create {}: {e}",
+            marker.display()
+        ))),
+    })?;
+    failpoint("marker")
+        .and_then(|()| write_all_synced(&mut file, marker, &format!("{}\n", backup.display())))
+        .and_then(|()| sync_dir(parent))
+        .map_err(MarkerFailure::Partial)
 }
 
 fn clear_marker(marker: &Path, parent: &Path) -> Result<(), TlsError> {
@@ -1041,6 +1100,59 @@ mod tests {
             assert!(invalid.contains(&backup.display().to_string()), "{invalid}");
             assert!(!invalid.contains("self-host reset"), "{invalid}");
         }
+    }
+
+    #[test]
+    fn a_failed_marker_write_is_removed_with_the_staging_and_backup() {
+        let dir = fresh_dir("marker-write");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        fail_at(&["marker"]);
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let after = read_set(&dir);
+        let left = rotation_entries("marker-write");
+        let valid = validate_certificates_for_serve_in(&dir, "home.lan");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.to_string().contains("marker interrupted"), "{error}");
+        assert_eq!(after, before);
+        assert_eq!(left, 0, "no marker, staging or backup remains");
+        assert!(valid.is_ok(), "{valid:?}");
+    }
+
+    #[test]
+    fn a_partial_marker_that_cannot_be_removed_keeps_its_backup() {
+        let dir = fresh_dir("marker-stuck");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        fail_at(&["marker", "unmark"]);
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let after = read_set(&dir);
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        let marked = marker.exists();
+        let backup = rotation_backup(&dir).unwrap();
+        let backed_up = read_set(&backup);
+        let backup_valid = validate_certificates_in(&backup, "home.lan");
+        let left = rotation_entries("marker-stuck");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir_all(&backup).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let error = error.to_string();
+        assert!(error.contains("marker interrupted"), "{error}");
+        assert!(error.contains("unmark interrupted"), "{error}");
+        assert!(error.contains("were not changed"), "{error}");
+        assert!(error.contains(&marker.display().to_string()), "{error}");
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+        assert_eq!(after, before);
+        assert!(marked);
+        assert_eq!(backed_up, before);
+        assert!(backup_valid.is_ok(), "{backup_valid:?}");
+        assert_eq!(left, 2, "only the marker and the backup remain");
     }
 
     fn assert_names_backup_not_reset(error: &TlsError, backup: &Path) {
