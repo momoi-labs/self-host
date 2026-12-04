@@ -226,6 +226,7 @@ struct ProviderClient {
 
 impl ProviderClient {
     fn new() -> Result<Self, SourceError> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         Ok(Self {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())

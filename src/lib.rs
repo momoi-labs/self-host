@@ -1344,6 +1344,7 @@ async fn http_readiness(
     }
 
     let port = app.web_target_port.expect("checked above");
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = match reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_millis(500))
         .timeout(std::time::Duration::from_secs(2))

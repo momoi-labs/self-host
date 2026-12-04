@@ -182,7 +182,7 @@ impl CertificateEntry {
         let expires_at = certificate.validity().not_after.timestamp();
         let key =
             rustls_pemfile::private_key(&mut key.as_bytes())?.context("missing private key")?;
-        let key = rustls::crypto::ring::sign::any_supported_type(&key)
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .context("unsupported private key")?;
         let certified = CertifiedKey::new(certs, key);
         certified
@@ -306,7 +306,7 @@ impl CertificateManager {
     /// `dir` is authoritative Platform State, distinct from generated LAN CA files.
     /// Absent public.json means public issuance is disabled.
     pub fn open(dir: &Path, local_cert: &Path, local_key: &Path) -> anyhow::Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let local = CertificateEntry::from_pem(
             &std::fs::read_to_string(local_cert)?,
             &std::fs::read_to_string(local_key)?,

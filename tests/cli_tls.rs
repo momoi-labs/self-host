@@ -40,7 +40,7 @@ impl Host {
             .unwrap()
             .signed_by(&key, &ca, &ca_key)
             .unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(

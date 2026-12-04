@@ -273,14 +273,17 @@ impl AcmeService {
         let mut public = vec![4];
         public.extend(URL_SAFE_NO_PAD.decode(jwk["x"].as_str().unwrap()).unwrap());
         public.extend(URL_SAFE_NO_PAD.decode(jwk["y"].as_str().unwrap()).unwrap());
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, public)
-            .verify(
-                format!("{protected}.{payload}").as_bytes(),
-                &URL_SAFE_NO_PAD
-                    .decode(envelope["signature"].as_str().unwrap())
-                    .unwrap(),
-            )
-            .expect("valid signed ACME request");
+        aws_lc_rs::signature::UnparsedPublicKey::new(
+            &aws_lc_rs::signature::ECDSA_P256_SHA256_FIXED,
+            public,
+        )
+        .verify(
+            format!("{protected}.{payload}").as_bytes(),
+            &URL_SAFE_NO_PAD
+                .decode(envelope["signature"].as_str().unwrap())
+                .unwrap(),
+        )
+        .expect("valid signed ACME request");
         state.signed_requests += 1;
         if url.ends_with("/new-account") {
             state.jwk = Some(jwk);
@@ -516,7 +519,7 @@ impl Fixture {
             FIXTURE_ID.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let mut ca_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![
@@ -762,7 +765,7 @@ impl rustls::client::danger::ServerCertVerifier for TrustAnything {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

@@ -39,18 +39,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            command: zigbuild
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            command: zigbuild
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            command: build
           - os: macos-latest
             target: aarch64-apple-darwin
-            command: build
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
     steps:
@@ -87,10 +83,7 @@ jobs:
         with:
           version: 0.13.0
 
-      - run: cargo install --locked cargo-zigbuild
-        if: runner.os == 'Linux'
-
-      - run: cargo ${{ matrix.command }} --release --locked --target ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Build bundled s6
         run: ./scripts/release-s6.sh ${{ matrix.target }}

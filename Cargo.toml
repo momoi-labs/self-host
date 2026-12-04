@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
+aws-lc-rs = "1"
 async-trait = "0.1"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
@@ -17,25 +18,24 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto", "http1", "http2"] }
 indexmap = { version = "2", features = ["serde"] }
-instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
+instant-acme = { version = "0.8.5", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
 libc = "0.2"
 md-5 = "0.10"
 # S3 for PostgreSQL backups (ADR-0035). It needs reqwest 0.13; the second
-# entry only turns on that reqwest's TLS with the ring provider the rest of
-# the binary uses, instead of the aws-lc-rs default.
-object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest", "ring"] }
+# entry only turns on that reqwest's TLS with the process-wide aws-lc-rs
+# provider the rest of the binary installs.
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest", "aws-lc-rs"] }
 object_store_reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 mime_guess = "2"
 pem = "3"
 portable-pty = "0.9"
 rand = "0.9"
-ring = "0.17"
-rcgen = { version = "0.13", features = ["x509-parser"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots-no-provider", "stream"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 rust-embed = "8"
-rustls = { version = "0.23", default-features = false, features = ["tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
@@ -45,7 +45,7 @@ sha2 = "0.10"
 socket2 = "0.6"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 tokio = { version = "1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
 tokio-stream = "0.1"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["auth", "fs"] }

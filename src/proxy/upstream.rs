@@ -150,7 +150,7 @@ impl Clients {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn native_roots() -> Arc<rustls::RootCertStore> {
@@ -172,7 +172,7 @@ pub(super) fn client_config(pin: Option<Fingerprint>) -> rustls::ClientConfig {
     let provider = provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .expect("the ring provider supports the default protocol versions");
+        .expect("the aws-lc-rs provider supports the default protocol versions");
     let mut config = match pin {
         Some(pin) => builder
             .dangerous()
@@ -299,7 +299,7 @@ pub async fn presented_certificate(
     });
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .expect("the ring provider supports the default protocol versions")
+        .expect("the aws-lc-rs provider supports the default protocol versions")
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();

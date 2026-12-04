@@ -143,6 +143,7 @@ async fn gone(pid: i32) {
 #[tokio::test]
 #[ignore = "requires the disposable macOS installation fixture"]
 async fn native_accounts_lifecycle_logs_and_process_groups() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     assert_eq!(std::env::var("SELF_HOST_NATIVE_TEST").as_deref(), Ok("1"));
     assert_ne!(
         unsafe { libc::geteuid() },

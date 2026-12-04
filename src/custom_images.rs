@@ -441,6 +441,7 @@ async fn cached_tool_catalog<'a>(
 async fn load_tool_catalog(url: &str) -> anyhow::Result<Vec<Tool>> {
     use futures_util::{StreamExt, TryStreamExt};
 
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .build()?;
