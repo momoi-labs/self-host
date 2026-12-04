@@ -182,6 +182,7 @@ pub const ROUTES: &[(&str, &str, Scope)] = &[
     ("GET", "/certificates/acme", Admin),
     ("PUT", "/certificates/acme", Admin),
     ("DELETE", "/certificates/acme", Admin),
+    ("POST", "/certificates/renew", Admin),
     ("GET", "/source/credentials", Admin),
     ("POST", "/source/credentials", Admin),
     ("POST", "/source/inspect", Admin),

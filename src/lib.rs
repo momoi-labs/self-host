@@ -303,6 +303,7 @@ fn build_platform_with_native<S: StateStore>(
                 .put(save_acme_settings)
                 .delete(remove_acme_settings),
         )
+        .route("/certificates/renew", post(renew_certificates))
         .route(
             "/source/credentials",
             get(source_credentials).post(save_source_credential),
@@ -581,6 +582,47 @@ async fn save_acme_settings(Json(settings): Json<certificates::AcmeSettings>) ->
             .into_response();
     }
     acme_settings().await
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewalBody {
+    hostname: Option<String>,
+}
+
+async fn renew_certificates(body: axum::body::Bytes) -> Response {
+    let body = if body.iter().all(u8::is_ascii_whitespace) {
+        RenewalBody::default()
+    } else {
+        match serde_json::from_slice::<RenewalBody>(&body) {
+            Ok(body) => body,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorReport::plain(format!(
+                        "invalid renewal request: {error}"
+                    ))),
+                )
+                    .into_response();
+            }
+        }
+    };
+    let dir = file_store::state_dir().join("certificates");
+    match certificates::request_renewal(&dir, body.hostname.as_deref()) {
+        Ok(hostnames) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "hostnames": hostnames })),
+        )
+            .into_response(),
+        Err(error) => {
+            let status = match error.downcast_ref::<certificates::RenewalRefused>() {
+                Some(certificates::RenewalRefused::Disabled) => StatusCode::BAD_REQUEST,
+                Some(certificates::RenewalRefused::UnknownHostname(_)) => StatusCode::NOT_FOUND,
+                None => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(ErrorReport::plain(format!("{error:#}")))).into_response()
+        }
+    }
 }
 
 async fn remove_acme_settings() -> Response {
@@ -3688,7 +3730,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acme_settings_are_saved_validated_and_removed_through_the_api() {
+    async fn acme_settings_are_saved_validated_renewed_and_removed_through_the_api() {
         let (router, store) = setup_initialized_app("test-key", "home.lan").await;
         let response = send(&router, "/certificates/acme", None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -3707,6 +3749,59 @@ mod tests {
         let response = send(&router, "/certificates/acme", Some("test-key")).await;
         let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+
+        let renew = json!({"hostname": "blog.example.invalid"});
+        let response = post_json(&router, "/certificates/renew", None, renew.clone()).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        crate::agent_tests::insert_key(
+            &store,
+            "readonly0000-secret",
+            crate::store::ApiKeyRecord {
+                label: "viewer".into(),
+                kind: "human".into(),
+                scopes: Some(vec!["read".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        let response = post_json(
+            &router,
+            "/certificates/renew",
+            Some("readonly0000-secret"),
+            renew.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = post_json(
+            &router,
+            "/certificates/renew",
+            Some("test-key"),
+            renew.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let dir = file_store::state_dir().join("certificates");
+        let mut public: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("public.json")).unwrap()).unwrap();
+        public["hostnames"] = json!(["blog.example.invalid"]);
+        std::fs::write(dir.join("public.json"), public.to_string()).unwrap();
+        let response = post_json(
+            &router,
+            "/certificates/renew",
+            Some("test-key"),
+            renew.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"hostnames": ["blog.example.invalid"]})
+        );
+        let response = post_json(&router, "/certificates/renew", Some("test-key"), json!({})).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert!(dir.join("renew.json").exists());
+        std::fs::remove_file(dir.join("renew.json")).unwrap();
 
         let with_dns = json!({"directory_url": "https://acme-staging-v02.api.letsencrypt.org/directory", "email": "operator@example.invalid", "dns": {"provider": "desec", "zone": "int.example.invalid", "token": "super-secret-token"}});
         let response = put_json(&router, "/certificates/acme", Some("test-key"), with_dns).await;
@@ -3769,6 +3864,8 @@ mod tests {
 
         let response = delete_req(&router, "/certificates/acme", Some("test-key")).await;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let response = post_json(&router, "/certificates/renew", Some("test-key"), json!({})).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let response = send(&router, "/certificates/acme", Some("test-key")).await;
         let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
         assert_eq!(
