@@ -136,6 +136,19 @@ async fn a_failed_requested_renewal_keeps_the_p256_certificate_and_is_not_repeat
         assert!(status.last_error.is_some());
     }
 
+    let refused = request_renewal(&state(&fixture), Some(BLOG)).unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<RenewalRefused>(),
+        Some(RenewalRefused::Backoff { hostname, retry_at }) if hostname == BLOG && *retry_at == at + RETRY_SECONDS
+    ));
+    assert_eq!(
+        request_renewal(&state(&fixture), None).unwrap(),
+        Vec::<String>::new(),
+        "every name is still backing off"
+    );
+    assert!(!state(&fixture).join(RENEWAL_FILE).exists());
+    assert!(!first_status(&fixture, BLOG).renewal_requested);
+
     fixture.service.fail.store(false, Ordering::SeqCst);
     fixture.manager.reconcile_at(at + 60).await.unwrap();
     assert_eq!(
@@ -156,4 +169,168 @@ fn a_renewal_needs_issuance_on() {
         Some(RenewalRefused::Disabled)
     ));
     assert!(!dir.exists());
+}
+
+fn queued(fixture: &Fixture) -> BTreeSet<String> {
+    read_optional::<RenewalRequest>(&state(fixture).join(RENEWAL_FILE))
+        .unwrap()
+        .unwrap_or_default()
+        .hostnames
+}
+
+#[tokio::test]
+async fn concurrent_renewal_requests_and_claims_lose_no_name() {
+    let fixture = Fixture::new().await;
+    install_p256(&fixture);
+    let dir = state(&fixture);
+
+    for _ in 0..20 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for hostname in [BLOG, ALIAS] {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    request_renewal(dir, Some(hostname)).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            queued(&fixture),
+            BTreeSet::from([ALIAS.to_string(), BLOG.to_string()])
+        );
+        std::fs::remove_file(dir.join(RENEWAL_FILE)).unwrap();
+    }
+
+    for _ in 0..20 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let (dir, barrier, manager) = (&dir, &barrier, &fixture.manager);
+            scope.spawn(move || {
+                barrier.wait();
+                request_renewal(dir, Some(BLOG)).unwrap();
+            });
+            scope.spawn(move || {
+                barrier.wait();
+                manager.take_renewal_request(true).unwrap();
+            });
+        });
+        fixture.manager.take_renewal_request(true).unwrap();
+        assert!(first_status(&fixture, BLOG).renewal_requested);
+        assert!(!dir.join(RENEWAL_FILE).exists());
+        fixture
+            .manager
+            .inner
+            .statuses
+            .write()
+            .unwrap()
+            .get_mut(BLOG)
+            .unwrap()
+            .renewal_requested = false;
+    }
+}
+
+fn reopen(fixture: &Fixture) -> CertificateManager {
+    CertificateManager::open(
+        &state(fixture),
+        &fixture.dir.join("cert.pem"),
+        &fixture.dir.join("key.pem"),
+    )
+    .unwrap()
+}
+
+fn bundle_curve(fixture: &Fixture, hostname: &str) -> String {
+    let bundle: CertificateBundle = read_optional(&bundle_path(&state(fixture), hostname))
+        .unwrap()
+        .unwrap();
+    curve(pem::parse(bundle.chain_pem).unwrap().contents())
+}
+
+fn persisted_status(fixture: &Fixture, hostname: &str) -> CertificateStatus {
+    read_optional::<BTreeMap<String, CertificateStatus>>(&state(fixture).join("status.json"))
+        .unwrap()
+        .unwrap()
+        .remove(hostname)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_renewal_request_survives_a_restart_before_and_after_it_is_claimed() {
+    let fixture = Fixture::with_dns(Some(vec![Duration::ZERO, Duration::ZERO])).await;
+    let yard = format!("yard.{ZONE}");
+    fixture.manager.reconcile_at(now()).await.unwrap();
+    let issued = orders(&fixture);
+    let first = std::fs::read(bundle_path(&state(&fixture), &yard)).unwrap();
+
+    request_renewal(&state(&fixture), Some(&yard)).unwrap();
+    let restarted = reopen(&fixture);
+    restarted.reconcile_at(now()).await.unwrap();
+    assert_eq!(orders(&fixture), issued + 1);
+    let second = std::fs::read(bundle_path(&state(&fixture), &yard)).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(bundle_curve(&fixture, &yard), P384);
+
+    request_renewal(&state(&fixture), Some(&yard)).unwrap();
+    restarted.take_renewal_request(true).unwrap();
+    drop(restarted);
+    assert!(!state(&fixture).join(RENEWAL_FILE).exists());
+    assert!(persisted_status(&fixture, &yard).renewal_requested);
+    let restarted = reopen(&fixture);
+    assert!(
+        restarted
+            .status()
+            .iter()
+            .any(|status| status.hostname == yard && status.renewal_requested)
+    );
+    restarted.reconcile_at(now()).await.unwrap();
+    assert_eq!(orders(&fixture), issued + 2);
+    assert_ne!(
+        std::fs::read(bundle_path(&state(&fixture), &yard)).unwrap(),
+        second
+    );
+    assert_eq!(bundle_curve(&fixture, &yard), P384);
+    let status = persisted_status(&fixture, &yard);
+    assert!(!status.renewal_requested && status.last_error.is_none());
+}
+
+#[tokio::test]
+async fn a_malformed_renewal_request_is_dropped_and_scheduled_issuance_still_runs() {
+    let fixture = Fixture::new().await;
+    std::fs::write(state(&fixture).join(RENEWAL_FILE), b"{not json").unwrap();
+
+    fixture.manager.reconcile_at(now()).await.unwrap();
+
+    assert!(!state(&fixture).join(RENEWAL_FILE).exists());
+    assert_eq!(orders(&fixture), 2);
+    for hostname in [BLOG, ALIAS] {
+        let status = first_status(&fixture, hostname);
+        assert!(status.last_error.is_none() && status.renew_at.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_requested_wildcard_renewal_uses_dns_01_with_p384_and_cleans_up_its_record() {
+    let fixture = Fixture::with_dns(Some(vec![Duration::ZERO, Duration::ZERO])).await;
+    let dns = fixture.dns.as_ref().unwrap();
+    let wildcard = format!("*.{ZONE}");
+    let app = format!("app.{ZONE}");
+    fixture.manager.set_suffix(ZONE);
+    fixture.manager.reconcile_at(now()).await.unwrap();
+    let before = fixture.peer_leaf(&app, true).await.unwrap();
+    let writes = dns.writes.load(Ordering::SeqCst);
+
+    assert_eq!(
+        request_renewal(&state(&fixture), Some(&wildcard)).unwrap(),
+        vec![wildcard.clone()]
+    );
+    fixture.manager.reconcile_at(now()).await.unwrap();
+
+    let after = fixture.peer_leaf(&app, true).await.unwrap();
+    assert_ne!(after, before);
+    assert_eq!(curve(&after), P384);
+    assert_eq!(wildcard_orders(&fixture).len(), 2);
+    assert!(dns.writes.load(Ordering::SeqCst) > writes);
+    assert!(!dns.has(&format!("_acme-challenge.{ZONE}")));
+    let status = first_status(&fixture, &wildcard);
+    assert!(!status.renewal_requested && status.last_error.is_none());
 }

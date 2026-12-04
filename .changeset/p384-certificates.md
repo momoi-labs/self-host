@@ -8,9 +8,17 @@ them or they renew on schedule. Nothing rotates on boot.
 
 `self-host certificates rotate-lan` issues a new LAN certificate under the
 same CA while the Platform is stopped, and `--include-ca` also replaces the
-LAN CA. Both copy the previous files aside first and print the old and new
-CA fingerprints. `--dry-run` writes nothing.
+LAN CA. Both copy the previous files aside first, build and check the new set
+in a staging directory, and print the old and new CA fingerprints. If the
+swap fails, the previous set is restored. If that fails too, the error and
+the boot check name the backup directory to copy back by hand. The backup
+holds the previous private keys, so remove it once the new certificates
+work. `--dry-run` writes nothing. Symlinked LAN certificate files are
+refused.
 
 `self-host certificates renew [--hostname <name>]` and
 `POST /certificates/renew` ask the daemon to renew public certificates on its
-next reconcile. The current certificate keeps serving if the renewal fails.
+next reconcile. The request survives a daemon restart and is recorded in the
+event history. The current certificate keeps serving if the renewal fails. A
+name still backing off after a failed attempt is refused with `429` when asked
+for by name, and left out when every name is renewed.

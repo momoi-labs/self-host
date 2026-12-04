@@ -40,6 +40,7 @@ const DNS_POLL: Duration = Duration::from_secs(1);
 const CHALLENGE_LABEL: &str = "_acme-challenge";
 const MAX_RENEWAL_SECONDS: i64 = 30 * 24 * 3600;
 const RENEWAL_FILE: &str = "renew.json";
+const RENEWAL_LOCK: &str = ".renew.lock";
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +124,8 @@ pub struct CertificateStatus {
     pub last_attempt: Option<i64>,
     pub retry_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub renewal_requested: bool,
 }
 
 impl CertificateStatus {
@@ -136,6 +139,7 @@ impl CertificateStatus {
             last_attempt: None,
             retry_at: None,
             last_error: None,
+            renewal_requested: false,
         }
     }
 }
@@ -471,7 +475,8 @@ impl CertificateManager {
             .values()
             .filter(|status| {
                 status.retry_at.is_none_or(|retry| now >= retry)
-                    && status.renew_at.is_none_or(|renew| now >= renew)
+                    && (status.renewal_requested
+                        || status.renew_at.is_none_or(|renew| now >= renew))
             })
             .map(|status| status.hostname.clone())
             .collect();
@@ -503,6 +508,7 @@ impl CertificateManager {
             let mut statuses = self.inner.statuses.write().unwrap();
             let status = statuses.get_mut(&hostname).unwrap();
             status.last_attempt = Some(now);
+            status.renewal_requested = false;
             match result {
                 Ok(bundle) => {
                     // Validate and persist before replacing the live key.
@@ -555,31 +561,33 @@ impl CertificateManager {
 
     fn take_renewal_request(&self, persist: bool) -> anyhow::Result<()> {
         let marker = self.inner.dir.join(RENEWAL_FILE);
-        if std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            std::fs::remove_file(&marker)?;
-            bail!("certificate state cannot be a symlink");
+        if std::fs::symlink_metadata(&marker).is_err() {
+            return Ok(());
         }
-        let claimed = marker.with_extension("claimed");
-        match std::fs::rename(&marker, &claimed) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        }
-        let request = std::fs::read(&claimed);
-        std::fs::remove_file(&claimed)?;
-        let request: RenewalRequest =
-            serde_json::from_slice(&request?).context("invalid certificate renewal request")?;
+        let _lock = renewal_lock(&self.inner.dir)?;
+        let request = match read_optional::<RenewalRequest>(&marker) {
+            Ok(Some(request)) => request,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(cause = %format!("{error:#}"), "discarding an unreadable certificate renewal request");
+                remove_synced(&marker)?;
+                return Ok(());
+            }
+        };
         let mut statuses = self.inner.statuses.write().unwrap();
+        let mut taken = Vec::new();
         for hostname in &request.hostnames {
             if let Some(status) = statuses.get_mut(hostname) {
-                status.renew_at = None;
-                status.retry_at = None;
+                status.renewal_requested = true;
+                taken.push(hostname.clone());
             }
         }
         if persist {
             atomic_json(&self.inner.dir.join("status.json"), &*statuses)?;
         }
-        tracing::info!(hostnames = ?request.hostnames, "public certificate renewal requested");
+        drop(statuses);
+        remove_synced(&marker)?;
+        tracing::info!(hostnames = ?taken, "public certificate renewal requested");
         Ok(())
     }
 
@@ -851,6 +859,7 @@ struct RenewalRequest {
 pub enum RenewalRefused {
     Disabled,
     UnknownHostname(String),
+    Backoff { hostname: String, retry_at: i64 },
 }
 
 impl std::fmt::Display for RenewalRefused {
@@ -859,6 +868,19 @@ impl std::fmt::Display for RenewalRefused {
             Self::Disabled => f.write_str("public certificate issuance is off"),
             Self::UnknownHostname(hostname) => {
                 write!(f, "{hostname} has no managed public certificate")
+            }
+            Self::Backoff { hostname, retry_at } => {
+                let at = time::OffsetDateTime::from_unix_timestamp(*retry_at)
+                    .ok()
+                    .and_then(|at| {
+                        at.format(&time::format_description::well_known::Rfc3339)
+                            .ok()
+                    })
+                    .unwrap_or_else(|| retry_at.to_string());
+                write!(
+                    f,
+                    "{hostname} failed its last ACME attempt; the next one is allowed at {at}"
+                )
             }
         }
     }
@@ -871,22 +893,67 @@ pub fn request_renewal(dir: &Path, hostname: Option<&str>) -> anyhow::Result<Vec
     let Some(config) = read_config(dir)? else {
         return Err(RenewalRefused::Disabled.into());
     };
+    let _lock = renewal_lock(dir)?;
     let statuses = read_optional::<BTreeMap<String, CertificateStatus>>(&dir.join("status.json"))?
         .unwrap_or_default();
-    let known: BTreeSet<String> = statuses.into_keys().chain(config.hostnames).collect();
+    let now = now();
+    let backoff = |hostname: &str| {
+        statuses
+            .get(hostname)
+            .and_then(|status| status.retry_at)
+            .filter(|retry_at| *retry_at > now)
+    };
+    let known: BTreeSet<String> = statuses.keys().cloned().chain(config.hostnames).collect();
     let wanted: BTreeSet<String> = match hostname.map(str::to_ascii_lowercase) {
-        Some(hostname) if known.contains(&hostname) => BTreeSet::from([hostname]),
+        Some(hostname) if known.contains(&hostname) => match backoff(&hostname) {
+            Some(retry_at) => return Err(RenewalRefused::Backoff { hostname, retry_at }.into()),
+            None => BTreeSet::from([hostname]),
+        },
         Some(hostname) => return Err(RenewalRefused::UnknownHostname(hostname).into()),
-        None => known,
+        None => known
+            .into_iter()
+            .filter(|hostname| backoff(hostname).is_none())
+            .collect(),
     };
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
     let marker = dir.join(RENEWAL_FILE);
-    let mut request = read_optional::<RenewalRequest>(&marker)?.unwrap_or_default();
+    let mut request = read_optional::<RenewalRequest>(&marker)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     request.hostnames.extend(wanted.iter().cloned());
     atomic_json(&marker, &request)?;
     Ok(wanted.into_iter().collect())
+}
+
+fn renewal_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
+    let path = dir.join(RENEWAL_LOCK);
+    reject_symlink(&path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+fn remove_synced(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::File::open(path.parent().context("certificate state has no parent")?)?.sync_all()?;
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

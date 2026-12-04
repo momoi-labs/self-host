@@ -303,7 +303,7 @@ fn build_platform_with_native<S: StateStore>(
                 .put(save_acme_settings)
                 .delete(remove_acme_settings),
         )
-        .route("/certificates/renew", post(renew_certificates))
+        .route("/certificates/renew", post(renew_certificates::<S>))
         .route(
             "/source/credentials",
             get(source_credentials).post(save_source_credential),
@@ -590,7 +590,10 @@ struct RenewalBody {
     hostname: Option<String>,
 }
 
-async fn renew_certificates(body: axum::body::Bytes) -> Response {
+async fn renew_certificates<S: StateStore>(
+    State(state): State<AppState<S>>,
+    body: axum::body::Bytes,
+) -> Response {
     let body = if body.iter().all(u8::is_ascii_whitespace) {
         RenewalBody::default()
     } else {
@@ -609,15 +612,43 @@ async fn renew_certificates(body: axum::body::Bytes) -> Response {
     };
     let dir = file_store::state_dir().join("certificates");
     match certificates::request_renewal(&dir, body.hostname.as_deref()) {
-        Ok(hostnames) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "hostnames": hostnames })),
-        )
-            .into_response(),
+        Ok(hostnames) => {
+            let mut event = audit::event(
+                "configure",
+                audit::Subject {
+                    kind: "settings".into(),
+                    id: "public-certificates".into(),
+                    name: "Public certificates".into(),
+                    available: None,
+                },
+                "completed",
+                audit::actor(),
+                "Certificate renewal requested.",
+            );
+            event.changes = Some(vec![audit::Change {
+                setting: "renewal".into(),
+                from: body
+                    .hostname
+                    .as_deref()
+                    .map_or("every managed hostname".into(), str::to_ascii_lowercase),
+                to: if hostnames.is_empty() {
+                    "nothing queued".into()
+                } else {
+                    format!("queued {}", hostnames.join(", "))
+                },
+            }]);
+            audit::record(&state, event).await;
+            (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "hostnames": hostnames })),
+            )
+                .into_response()
+        }
         Err(error) => {
             let status = match error.downcast_ref::<certificates::RenewalRefused>() {
                 Some(certificates::RenewalRefused::Disabled) => StatusCode::BAD_REQUEST,
                 Some(certificates::RenewalRefused::UnknownHostname(_)) => StatusCode::NOT_FOUND,
+                Some(certificates::RenewalRefused::Backoff { .. }) => StatusCode::TOO_MANY_REQUESTS,
                 None => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, Json(ErrorReport::plain(format!("{error:#}")))).into_response()
@@ -3798,10 +3829,63 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"hostnames": ["blog.example.invalid"]})
         );
+        let events: Vec<Value> = store
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        let renewal = events
+            .iter()
+            .find(|event| {
+                event["description"] == "Certificate renewal requested."
+                    && event["status"] == "completed"
+            })
+            .expect("the renewal request is audited");
+        assert_eq!(renewal["action"], "configure");
+        assert_eq!(renewal["subject"]["id"], "public-certificates");
+        assert_eq!(renewal["apiName"], "admin");
+        assert_eq!(
+            renewal["changes"],
+            json!([{"setting": "renewal", "from": "blog.example.invalid", "to": "queued blog.example.invalid"}])
+        );
+        let refused = events
+            .iter()
+            .filter(|event| event["subject"]["id"] == "public-certificates")
+            .filter(|event| event["status"] == "failed")
+            .count();
+        assert_eq!(
+            refused, 1,
+            "the refused request for an unknown name is audited"
+        );
+        let mut status: Value = json!({"blog.example.invalid": {
+            "hostname": "blog.example.invalid", "state": "renewal_failed",
+            "not_before": null, "expires_at": null, "renew_at": null,
+            "last_attempt": 1, "retry_at": i64::MAX / 2, "last_error": "rate limited"}});
+        std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        let response = post_json(
+            &router,
+            "/certificates/renew",
+            Some("test-key"),
+            renew.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let response = post_json(&router, "/certificates/renew", Some("test-key"), json!({})).await;
+        let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"hostnames": []}),
+            "a name in backoff is left out of a renewal of every name"
+        );
+        status["blog.example.invalid"]["retry_at"] = Value::Null;
+        std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
         let response = post_json(&router, "/certificates/renew", Some("test-key"), json!({})).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         assert!(dir.join("renew.json").exists());
         std::fs::remove_file(dir.join("renew.json")).unwrap();
+        std::fs::remove_file(dir.join("status.json")).unwrap();
 
         let with_dns = json!({"directory_url": "https://acme-staging-v02.api.letsencrypt.org/directory", "email": "operator@example.invalid", "dns": {"provider": "desec", "zone": "int.example.invalid", "token": "super-secret-token"}});
         let response = put_json(&router, "/certificates/acme", Some("test-key"), with_dns).await;
@@ -3882,7 +3966,7 @@ mod tests {
             .iter()
             .filter(|event| event.subject.id == "public-certificates")
             .collect();
-        assert_eq!(certificates.len(), 8, "{recorded:?}");
+        assert_eq!(certificates.len(), 14, "{recorded:?}");
         assert!(
             certificates
                 .iter()
