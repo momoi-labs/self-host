@@ -610,8 +610,22 @@ async fn renew_certificates<S: StateStore>(
             }
         }
     };
+    let suffix = match state.store.get_state("dns_suffix").await {
+        Ok(suffix) => suffix,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
+    let app_hostnames = match (&suffix, state.store.list_applications().await) {
+        (Some(suffix), Ok(apps)) => certificates::public_hostnames(&apps, suffix),
+        (None, Ok(_)) => std::collections::BTreeSet::new(),
+        (_, Err(error)) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
     let dir = file_store::state_dir().join("certificates");
-    match certificates::request_renewal(&dir, body.hostname.as_deref()) {
+    match certificates::request_renewal(
+        &dir,
+        body.hostname.as_deref(),
+        app_hostnames,
+        suffix.as_deref(),
+    ) {
         Ok(hostnames) => {
             let mut event = audit::event(
                 "configure",
@@ -3880,9 +3894,29 @@ mod tests {
             "a name in backoff is left out of a renewal of every name"
         );
         status["blog.example.invalid"]["retry_at"] = Value::Null;
+        status["gone.example.invalid"] = status["blog.example.invalid"].clone();
+        status["gone.example.invalid"]["hostname"] = json!("gone.example.invalid");
         std::fs::write(dir.join("status.json"), status.to_string()).unwrap();
+        let response = post_json(
+            &router,
+            "/certificates/renew",
+            Some("test-key"),
+            json!({"hostname": "gone.example.invalid"}),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "a name no Application or setting manages is refused"
+        );
         let response = post_json(&router, "/certificates/renew", Some("test-key"), json!({})).await;
         assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"hostnames": ["blog.example.invalid"]}),
+            "a stale status entry is left out of a renewal of every name"
+        );
         assert!(dir.join("renew.json").exists());
         std::fs::remove_file(dir.join("renew.json")).unwrap();
         std::fs::remove_file(dir.join("status.json")).unwrap();
@@ -3966,7 +4000,7 @@ mod tests {
             .iter()
             .filter(|event| event.subject.id == "public-certificates")
             .collect();
-        assert_eq!(certificates.len(), 14, "{recorded:?}");
+        assert_eq!(certificates.len(), 15, "{recorded:?}");
         assert!(
             certificates
                 .iter()
