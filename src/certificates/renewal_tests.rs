@@ -476,3 +476,28 @@ async fn a_status_without_a_digest_keeps_a_queued_renewal() {
     assert_eq!(orders(&fixture), issued + 1);
     assert_eq!(bundle_curve(&fixture, &yard), P384);
 }
+
+#[tokio::test]
+async fn a_claimed_renewal_without_a_digest_survives_a_restart() {
+    let fixture = Fixture::with_dns(Some(vec![Duration::ZERO, Duration::ZERO])).await;
+    let (yard, manager) = yard_on_p256(&fixture).await;
+    let issued = orders(&fixture);
+    claim_renewal(&fixture, &manager, &yard);
+    drop(manager);
+    let path = state(&fixture).join("status.json");
+    let mut statuses: BTreeMap<String, CertificateStatus> = read_optional(&path).unwrap().unwrap();
+    for status in statuses.values_mut() {
+        status.cert_sha256 = None;
+    }
+    atomic_json(&path, &statuses).unwrap();
+    assert!(!state(&fixture).join(RENEWAL_FILE).exists());
+
+    let restarted = reopen(&fixture);
+    let status = persisted_status(&fixture, &yard);
+    restarted.reconcile_at(now()).await.unwrap();
+
+    assert!(status.renewal_requested);
+    assert_eq!(orders(&fixture), issued + 1);
+    assert_eq!(bundle_curve(&fixture, &yard), P384);
+    assert!(!persisted_status(&fixture, &yard).renewal_requested);
+}

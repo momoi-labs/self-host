@@ -1156,12 +1156,17 @@ fn load_entry(
     match read_optional::<CertificateBundle>(&bundle_path(dir, hostname))? {
         Some(bundle) => match validated_bundle(hostname, &bundle) {
             Ok(entry) => {
-                if status.cert_sha256.as_deref() != Some(entry.sha256.as_str()) {
-                    status.renewal_requested = false;
-                    if status.cert_sha256.is_some() {
-                        status.retry_at = None;
-                        status.last_error = None;
+                let replaced = match &status.cert_sha256 {
+                    Some(sha256) => sha256 != &entry.sha256,
+                    None => {
+                        status.not_before != Some(entry.not_before)
+                            || status.expires_at != Some(entry.expires_at)
                     }
+                };
+                if replaced {
+                    status.renewal_requested = false;
+                    status.retry_at = None;
+                    status.last_error = None;
                 }
                 apply_entry_status(status, &entry);
                 Ok(Some(entry))
