@@ -99,13 +99,8 @@ async fn rotate_lan(
     }
     println!("Start the Platform to serve the new certificates.");
     println!(
-        "{} holds the previous private keys{}. Remove it once the new certificates work.",
-        rotation.backup.display(),
-        if include_ca {
-            ", including ca-key.pem"
-        } else {
-            ""
-        }
+        "{} holds the previous private keys, including ca-key.pem. Remove it once the new certificates work.",
+        rotation.backup.display()
     );
     drop(store);
     Ok(())
