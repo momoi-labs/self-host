@@ -586,8 +586,10 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("native-limits-{:032x}", rand::random::<u128>()));
         let path = directory.join("limits.json");
-        let mut limits = BuildLimits::default();
-        limits.max_source_bytes = 64 * 1024 * 1024;
+        let mut limits = BuildLimits {
+            max_source_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        };
         write_build_limits(&path, &limits).unwrap();
         assert_eq!(
             BuildLimits::parse(&std::fs::read(&path).unwrap()).unwrap(),
