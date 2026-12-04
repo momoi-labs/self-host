@@ -1,5 +1,45 @@
 # self-host
 
+## 0.25.0
+
+### Minor Changes
+
+- 4e5aeb6: Adopt the Momoi Labs OpenTelemetry-aligned structured logging standard. The
+  daemon now emits flat NDJSON logs to stdout by default, with a compact
+  human-readable terminal mode via `--log-format=pretty` or
+  `SELF_HOST_LOG_FORMAT=pretty`. CLI subcommands send tracing logs to stderr so
+  command output on stdout stays clean. HTTP API and reverse proxy requests
+  correlate W3C `traceparent` headers, echo `traceparent` and `x-request-id` on
+  responses, and log structured completion events without query strings.
+- c3d52cc: New LAN CAs, LAN certificates and public ACME certificates use ECDSA P-384
+  keys. Existing P-256 certificates keep loading and serving until you rotate
+  them or they renew on schedule. Nothing rotates on boot.
+  
+  `self-host certificates rotate-lan` issues a new LAN certificate under the
+  same CA while the Platform is stopped, and `--include-ca` also replaces the
+  LAN CA. Both copy the previous files aside first, build and check the new set
+  in a staging directory, and print the old and new CA fingerprints. If the
+  swap fails, the previous set is restored. If that fails too, the error and
+  the boot check name the backup directory to copy back by hand. The daemon
+  refuses to start while a rotation is unfinished or the LAN files do not
+  match. The backup holds the previous private keys, so remove it once the new
+  certificates work. `--dry-run` checks the current set and writes nothing.
+  Symlinked LAN certificate files are refused.
+  
+  `self-host certificates renew [--hostname <name>]` and
+  `POST /certificates/renew` ask the daemon to renew public certificates on its
+  next reconcile. The request survives a daemon restart and is recorded in the
+  event history. The current certificate keeps serving if the renewal fails. A
+  name still backing off after a failed attempt is refused with `429` when asked
+  for by name, and left out when every name is renewed. A name that no
+  Application or setting manages any more is refused with `404`.
+- 08d802b: TLS now uses the aws-lc-rs crypto provider and prefers the post-quantum
+  `X25519MLKEM768` key exchange. Clients that offer it get a hybrid
+  post-quantum handshake. Classical clients still negotiate `X25519`, and
+  TLS 1.2 clients keep working. Existing P-256 certificates load and serve
+  unchanged. Linux release binaries now build natively on x86_64 and arm64
+  Ubuntu 24.04 runners.
+
 ## 0.24.0
 
 ### Minor Changes
