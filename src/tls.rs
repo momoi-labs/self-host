@@ -505,20 +505,39 @@ pub fn rotate_lan_in(
     dns_suffix: &str,
     include_ca: bool,
 ) -> Result<LanRotation, TlsError> {
+    rotate_lan_with_stamp(
+        dir,
+        dns_suffix,
+        include_ca,
+        OffsetDateTime::now_utc().unix_timestamp_nanos(),
+    )
+}
+
+fn rotate_lan_with_stamp(
+    dir: &Path,
+    dns_suffix: &str,
+    include_ca: bool,
+    stamp: i128,
+) -> Result<LanRotation, TlsError> {
     validate_certificates_for_serve_in(dir, dns_suffix)?;
     let old_ca_fingerprint = ca_sha256_fingerprint_in(dir)?;
     let parent = dir
         .parent()
         .ok_or_else(|| TlsError::ConfigWrite(format!("{} has no parent", dir.display())))?;
-    let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
     let backup = sibling(dir, &format!("{BACKUP_PREFIX}{stamp}"))?;
     let backup_tmp = sibling(dir, &format!("rotation-backup-tmp-{stamp}"))?;
     let staging = sibling(dir, &format!("rotation-staging-{stamp}"))?;
-    let backed_up = create_private_dir(&backup_tmp)
-        .and_then(|()| failpoint("backup"))
+    create_private_dir(&backup_tmp)?;
+    let backed_up = failpoint("backup")
         .and_then(|()| copy_lan_files(dir, &backup_tmp))
         .and_then(|()| verify_certificates_in(&backup_tmp, dns_suffix, false))
         .and_then(|()| {
+            if std::fs::symlink_metadata(&backup).is_ok() {
+                return Err(TlsError::ConfigWrite(format!(
+                    "{} already exists",
+                    backup.display()
+                )));
+            }
             std::fs::rename(&backup_tmp, &backup)
                 .map_err(|e| TlsError::ConfigWrite(format!("move {}: {e}", backup.display())))
         });
@@ -531,7 +550,6 @@ pub fn rotate_lan_in(
         .and_then(|()| failpoint("staging-dir"))
         .and_then(|()| create_private_dir(&staging));
     if let Err(error) = prepared {
-        let _ = std::fs::remove_dir_all(&staging);
         let _ = std::fs::remove_dir_all(&backup);
         return Err(error);
     }
@@ -623,13 +641,14 @@ fn create_rotation_marker(
     backup: &Path,
     parent: &Path,
 ) -> Result<(), MarkerFailure> {
-    let written = create_private_file(staged)
-        .map_err(|e| TlsError::ConfigWrite(format!("create {}: {e}", staged.display())))
-        .and_then(|mut file| {
-            failpoint("marker").and_then(|()| {
-                write_all_synced(&mut file, staged, &format!("{}\n", backup.display()))
-            })
-        });
+    let mut file = create_private_file(staged).map_err(|e| {
+        MarkerFailure::NotCreated(TlsError::ConfigWrite(format!(
+            "create {}: {e}",
+            staged.display()
+        )))
+    })?;
+    let written = failpoint("marker")
+        .and_then(|()| write_all_synced(&mut file, staged, &format!("{}\n", backup.display())));
     let linked = written.map_err(MarkerFailure::NotCreated).and_then(|()| {
         std::fs::hard_link(staged, marker).map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => MarkerFailure::Exists,
@@ -1492,6 +1511,48 @@ mod tests {
             std::fs::remove_dir_all(&backup).unwrap();
             assert!(error.to_string().contains("cannot parse"), "{error}");
             assert_names_backup_not_reset(&error, &backup);
+        }
+    }
+
+    #[test]
+    fn a_colliding_rotation_path_is_kept_and_the_attempt_leaves_nothing() {
+        for suffix in [
+            "rotation-backup-tmp-42",
+            "before-rotation-42",
+            "rotation-staging-42",
+            "rotation-marker-42",
+        ] {
+            let name = format!("collide-{suffix}");
+            let dir = fresh_dir(&name);
+            write_p256_set(&dir, "home.lan");
+            let before = read_set(&dir);
+            let existing = sibling(&dir, suffix).unwrap();
+            let sentinel = if suffix.starts_with("rotation-marker") {
+                existing.clone()
+            } else {
+                std::fs::create_dir(&existing).unwrap();
+                existing.join("keep")
+            };
+            std::fs::write(&sentinel, "keep").unwrap();
+
+            let error = rotate_lan_with_stamp(&dir, "home.lan", true, 42).unwrap_err();
+
+            let kept = std::fs::read_to_string(&sentinel);
+            let after = read_set(&dir);
+            let left = rotation_entries(&name);
+            std::fs::remove_dir_all(&dir).unwrap();
+            if existing.is_dir() {
+                std::fs::remove_dir_all(&existing).unwrap();
+            } else {
+                std::fs::remove_file(&existing).unwrap();
+            }
+            assert!(
+                error.to_string().contains(&existing.display().to_string()),
+                "{suffix}: {error}"
+            );
+            assert_eq!(kept.unwrap(), "keep", "{suffix}");
+            assert_eq!(after, before, "{suffix}");
+            assert_eq!(left, 1, "{suffix}: only the colliding path remains");
         }
     }
 
