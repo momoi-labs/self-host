@@ -187,7 +187,7 @@ fn backup_stamp(dir: &Path, candidate: &Path) -> Option<i128> {
         .parse::<i128>()
         .ok()?;
     sibling(dir, &format!("{BACKUP_PREFIX}{stamp}"))
-        .is_ok_and(|expected| expected == candidate)
+        .is_ok_and(|expected| expected.as_os_str() == candidate.as_os_str())
         .then_some(stamp)
 }
 
