@@ -28,6 +28,7 @@ use instant_acme::{
 };
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
@@ -126,6 +127,8 @@ pub struct CertificateStatus {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renewal_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
 }
 
 impl CertificateStatus {
@@ -140,6 +143,7 @@ impl CertificateStatus {
             retry_at: None,
             last_error: None,
             renewal_requested: false,
+            cert_sha256: None,
         }
     }
 }
@@ -163,6 +167,7 @@ struct CertificateEntry {
     names: Vec<String>,
     not_before: i64,
     expires_at: i64,
+    sha256: String,
 }
 
 impl CertificateEntry {
@@ -183,6 +188,10 @@ impl CertificateEntry {
                 _ => None,
             })
             .collect();
+        let sha256 = Sha256::digest(leaf.as_ref())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let not_before = certificate.validity().not_before.timestamp();
         let expires_at = certificate.validity().not_after.timestamp();
         let key =
@@ -198,6 +207,7 @@ impl CertificateEntry {
             names,
             not_before,
             expires_at,
+            sha256,
         })
     }
 
@@ -441,21 +451,8 @@ impl CertificateManager {
         let _guard = self.inner.reconcile.lock().await;
         let config = read_config(&self.inner.dir)?;
         let suffix = self.inner.suffix.read().unwrap().clone();
-        let desired: BTreeSet<String> = match &config {
-            Some(config) => config
-                .hostnames
-                .iter()
-                .cloned()
-                .chain(hostnames.into_iter().filter(|name| valid_hostname(name)))
-                .chain(
-                    suffix
-                        .filter(|suffix| {
-                            valid_hostname(suffix)
-                                && config.dns.as_ref().is_some_and(|dns| dns.covers(suffix))
-                        })
-                        .map(|suffix| format!("*.{suffix}")),
-                )
-                .collect(),
+        let desired = match &config {
+            Some(config) => managed_hostnames(hostnames, suffix.as_deref(), config),
             None => BTreeSet::new(),
         };
         self.sync(desired, config.is_some())?;
@@ -888,7 +885,37 @@ impl std::fmt::Display for RenewalRefused {
 
 impl std::error::Error for RenewalRefused {}
 
-pub fn request_renewal(dir: &Path, hostname: Option<&str>) -> anyhow::Result<Vec<String>> {
+fn managed_hostnames(
+    app_hostnames: BTreeSet<String>,
+    suffix: Option<&str>,
+    config: &CertificateConfig,
+) -> BTreeSet<String> {
+    config
+        .hostnames
+        .iter()
+        .cloned()
+        .chain(
+            app_hostnames
+                .into_iter()
+                .filter(|name| valid_hostname(name)),
+        )
+        .chain(
+            suffix
+                .filter(|suffix| {
+                    valid_hostname(suffix)
+                        && config.dns.as_ref().is_some_and(|dns| dns.covers(suffix))
+                })
+                .map(|suffix| format!("*.{suffix}")),
+        )
+        .collect()
+}
+
+pub fn request_renewal(
+    dir: &Path,
+    hostname: Option<&str>,
+    app_hostnames: BTreeSet<String>,
+    suffix: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     reject_symlink(dir)?;
     let Some(config) = read_config(dir)? else {
         return Err(RenewalRefused::Disabled.into());
@@ -903,7 +930,8 @@ pub fn request_renewal(dir: &Path, hostname: Option<&str>) -> anyhow::Result<Vec
             .and_then(|status| status.retry_at)
             .filter(|retry_at| *retry_at > now)
     };
-    let known: BTreeSet<String> = statuses.keys().cloned().chain(config.hostnames).collect();
+    let suffix = suffix.map(str::to_ascii_lowercase);
+    let known = managed_hostnames(app_hostnames, suffix.as_deref(), &config);
     let wanted: BTreeSet<String> = match hostname.map(str::to_ascii_lowercase) {
         Some(hostname) if known.contains(&hostname) => match backoff(&hostname) {
             Some(retry_at) => return Err(RenewalRefused::Backoff { hostname, retry_at }.into()),
@@ -1128,6 +1156,13 @@ fn load_entry(
     match read_optional::<CertificateBundle>(&bundle_path(dir, hostname))? {
         Some(bundle) => match validated_bundle(hostname, &bundle) {
             Ok(entry) => {
+                if status.cert_sha256.as_deref() != Some(entry.sha256.as_str()) {
+                    status.renewal_requested = false;
+                    if status.cert_sha256.is_some() {
+                        status.retry_at = None;
+                        status.last_error = None;
+                    }
+                }
                 apply_entry_status(status, &entry);
                 Ok(Some(entry))
             }
@@ -1170,6 +1205,7 @@ fn apply_entry_status(status: &mut CertificateStatus, entry: &CertificateEntry) 
     status.not_before = Some(entry.not_before);
     status.expires_at = Some(entry.expires_at);
     status.renew_at = Some(entry.renew_at());
+    status.cert_sha256 = Some(entry.sha256.clone());
 }
 fn validated_bundle(
     hostname: &str,
