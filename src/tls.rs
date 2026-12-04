@@ -140,7 +140,9 @@ fn inconsistent(dir: &Path, problem: String, reset_hint: &str) -> TlsError {
 
 fn rotation_backup(dir: &Path) -> Option<PathBuf> {
     let marker = sibling(dir, ROTATION_MARKER).ok()?;
-    if let Ok(backup) = std::fs::read_to_string(&marker) {
+    if let Ok(backup) = std::fs::read_to_string(&marker)
+        && !backup.trim_end().is_empty()
+    {
         return Some(PathBuf::from(backup.trim_end()));
     }
     let prefix = format!("{}.{BACKUP_PREFIX}", dir.file_name()?.to_string_lossy());
@@ -433,7 +435,7 @@ pub fn rotate_lan_in(
                 dir.display()
             )));
         }
-        clear_marker(&marker, parent)?;
+        let _ = clear_marker(&marker, parent);
         return Err(error);
     }
     clear_marker(&marker, parent)?;
