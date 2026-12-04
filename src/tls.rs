@@ -159,26 +159,40 @@ fn rotation_backup(dir: &Path, dns_suffix: &str) -> Option<PathBuf> {
         && let Some(recorded) = recorded.strip_suffix('\n')
     {
         let candidate = PathBuf::from(recorded);
-        if is_complete_backup(&candidate, dns_suffix) {
+        if is_backup_sibling(dir, &candidate) && is_complete_backup(&candidate, dns_suffix) {
             return Some(candidate);
         }
     }
-    let prefix = format!("{}.{BACKUP_PREFIX}", dir.file_name()?.to_string_lossy());
     std::fs::read_dir(dir.parent()?)
         .ok()?
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let stamp = entry
-                .file_name()
-                .to_str()?
-                .strip_prefix(&prefix)?
-                .parse::<i128>()
-                .ok()?;
-            Some((stamp, entry.path()))
+            let path = entry.path();
+            Some((backup_stamp(dir, &path)?, path))
         })
         .filter(|(_, path)| is_complete_backup(path, dns_suffix))
         .max_by_key(|(stamp, _)| *stamp)
         .map(|(_, path)| path)
+}
+
+fn backup_stamp(dir: &Path, candidate: &Path) -> Option<i128> {
+    if candidate.parent() != dir.parent() {
+        return None;
+    }
+    let prefix = format!("{}.{BACKUP_PREFIX}", dir.file_name()?.to_string_lossy());
+    let stamp = candidate
+        .file_name()?
+        .to_str()?
+        .strip_prefix(&prefix)?
+        .parse::<i128>()
+        .ok()?;
+    sibling(dir, &format!("{BACKUP_PREFIX}{stamp}"))
+        .is_ok_and(|expected| expected == candidate)
+        .then_some(stamp)
+}
+
+fn is_backup_sibling(dir: &Path, candidate: &Path) -> bool {
+    backup_stamp(dir, candidate).is_some()
 }
 
 fn is_complete_backup(candidate: &Path, dns_suffix: &str) -> bool {
@@ -237,8 +251,14 @@ fn verify_certificates_in(
         ));
     }
 
-    let _ = parse_certificate(&ca_cert)?;
-    let leaf = parse_certificate(&cert)?;
+    let parse = |path: &Path| {
+        parse_certificate(path).map_err(|error| match error {
+            TlsError::ExistingCertificates(problem) => inconsistent(dir, lookup, problem, ""),
+            other => other,
+        })
+    };
+    let _ = parse(&ca_cert)?;
+    let leaf = parse(&cert)?;
     if !certificate_has_authority_key_identifier(&cert)? {
         return Err(inconsistent(
             dir,
@@ -1418,6 +1438,61 @@ mod tests {
             std::fs::remove_dir_all(path).unwrap();
         }
         assert_eq!(backup.as_deref(), Some(complete.as_path()));
+    }
+
+    #[test]
+    fn a_marker_naming_the_live_or_a_foreign_set_falls_back_to_the_real_backup() {
+        let dir = fresh_dir("marker-foreign");
+        let foreign = fresh_dir("marker-foreign-other");
+        write_p256_set(&dir, "home.lan");
+        write_p256_set(&foreign, "home.lan");
+        let backup = copy_backup(&dir, 1);
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+
+        let mut found = Vec::new();
+        for recorded in [&dir, &foreign] {
+            std::fs::write(&marker, format!("{}\n", recorded.display())).unwrap();
+            let refused = validate_certificates_for_serve_in(&dir, "home.lan").unwrap_err();
+            found.push((rotation_backup(&dir, "home.lan"), refused.to_string()));
+        }
+
+        std::fs::remove_file(&marker).unwrap();
+        for path in [&dir, &foreign, &backup] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        for (found, refused) in found {
+            assert_eq!(found.as_deref(), Some(backup.as_path()));
+            assert!(
+                refused.contains(&format!("from {} into", backup.display())),
+                "{refused}"
+            );
+            assert!(
+                !refused.contains(&format!("from {} ", dir.display())),
+                "{refused}"
+            );
+            assert!(
+                !refused.contains(&foreign.display().to_string()),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_corrupt_live_certificate_names_the_backup() {
+        for name in ["ca.pem", "cert.pem"] {
+            let label = format!("corrupt-{name}");
+            let dir = fresh_dir(&label);
+            write_p256_set(&dir, "home.lan");
+            let backup = copy_backup(&dir, 1);
+            std::fs::write(dir.join(name), "truncated").unwrap();
+
+            let error = validate_certificates_for_serve_in(&dir, "home.lan").unwrap_err();
+
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&backup).unwrap();
+            assert!(error.to_string().contains("cannot parse"), "{error}");
+            assert_names_backup_not_reset(&error, &backup);
+        }
     }
 
     #[test]
