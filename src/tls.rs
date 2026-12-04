@@ -164,7 +164,11 @@ fn rotation_backup(dir: &Path) -> Option<PathBuf> {
 }
 
 fn reject_symlinks(dir: &Path) -> Result<(), TlsError> {
-    for path in std::iter::once(dir.to_path_buf()).chain(LAN_FILES.map(|name| dir.join(name))) {
+    let marker = sibling(dir, ROTATION_MARKER).ok();
+    for path in std::iter::once(dir.to_path_buf())
+        .chain(LAN_FILES.map(|name| dir.join(name)))
+        .chain(marker)
+    {
         if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Err(TlsError::ExistingCertificates(format!(
                 "{} is a symlink; LAN certificate files must be regular files",
@@ -239,6 +243,37 @@ fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError
             .map_err(|e| TlsError::ConfigWrite(format!("secure {}: {e}", dir.display())))?;
     }
     Ok(())
+}
+
+fn unfinished_rotation(dir: &Path, marker: &Path) -> TlsError {
+    let recovery = match rotation_backup(dir) {
+        Some(backup) => format!(
+            "stop the Platform and copy {} from {} into {}",
+            LAN_FILES.join(", "),
+            backup.display(),
+            dir.display()
+        ),
+        None => "no backup was found; stop the Platform".into(),
+    };
+    TlsError::ExistingCertificates(format!(
+        "{} shows that a LAN rotation did not finish: {recovery}, or check that the files in {} are consistent and remove {}",
+        marker.display(),
+        dir.display(),
+        marker.display()
+    ))
+}
+
+pub fn validate_certificates_for_serve_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+    reject_symlinks(dir)?;
+    let marker = sibling(dir, ROTATION_MARKER)?;
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        return Err(unfinished_rotation(dir, &marker));
+    }
+    validate_certificates_in(dir, dns_suffix)
+}
+
+pub fn validate_certificates_for_serve(dns_suffix: &str) -> Result<(), TlsError> {
+    validate_certificates_for_serve_in(&certs_dir(), dns_suffix)
 }
 
 pub fn validate_certificates(dns_suffix: &str) -> Result<(), TlsError> {
@@ -395,8 +430,7 @@ pub fn rotate_lan_in(
     dns_suffix: &str,
     include_ca: bool,
 ) -> Result<LanRotation, TlsError> {
-    reject_symlinks(dir)?;
-    validate_certificates_in(dir, dns_suffix)?;
+    validate_certificates_for_serve_in(dir, dns_suffix)?;
     let old_ca_fingerprint = ca_sha256_fingerprint_in(dir)?;
     let parent = dir
         .parent()
@@ -421,7 +455,16 @@ pub fn rotate_lan_in(
     }
 
     let marker = sibling(dir, ROTATION_MARKER)?;
-    write_synced(&marker, &format!("{}\n", backup.display()))?;
+    if std::fs::symlink_metadata(&marker).is_ok() {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&backup);
+        return Err(unfinished_rotation(dir, &marker));
+    }
+    if let Err(error) = write_private_key(&marker, &format!("{}\n", backup.display())) {
+        let _ = std::fs::remove_dir_all(&staging);
+        let _ = std::fs::remove_dir_all(&backup);
+        return Err(error);
+    }
     sync_dir(parent)?;
     let replaced =
         replace_lan_files(&staging, dir).and_then(|()| validate_certificates_in(dir, dns_suffix));
@@ -438,10 +481,18 @@ pub fn rotate_lan_in(
         let _ = clear_marker(&marker, parent);
         return Err(error);
     }
-    clear_marker(&marker, parent)?;
+    let new_ca_fingerprint = ca_sha256_fingerprint_in(dir)?;
+    if let Err(error) = failpoint("clear").and_then(|()| clear_marker(&marker, parent)) {
+        return Err(TlsError::ConfigWrite(format!(
+            "the new certificates in {} are valid (old CA SHA-256 {old_ca_fingerprint}, new CA SHA-256 {new_ca_fingerprint}) and the previous set is in {}, but {error}; remove {} before starting the Platform",
+            dir.display(),
+            backup.display(),
+            marker.display()
+        )));
+    }
     Ok(LanRotation {
         old_ca_fingerprint,
-        new_ca_fingerprint: ca_sha256_fingerprint_in(dir)?,
+        new_ca_fingerprint,
         backup,
     })
 }
@@ -989,6 +1040,155 @@ mod tests {
             let invalid = invalid.to_string();
             assert!(invalid.contains(&backup.display().to_string()), "{invalid}");
             assert!(!invalid.contains("self-host reset"), "{invalid}");
+        }
+    }
+
+    fn assert_names_backup_not_reset(error: &TlsError, backup: &Path) {
+        let error = error.to_string();
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+        assert!(!error.contains("self-host reset"), "{error}");
+    }
+
+    #[test]
+    fn serving_refuses_an_interrupted_ca_swap_with_or_without_the_marker() {
+        let dir = fresh_dir("serve-interrupted");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        fail_at(&["replace", "rollback"]);
+        rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let after = read_set(&dir);
+        let backup = rotation_backup(&dir).unwrap();
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        let marked = validate_certificates_for_serve_in(&dir, "home.lan").unwrap_err();
+        std::fs::remove_file(&marker).unwrap();
+        let swapped = validate_certificates_for_serve_in(&dir, "home.lan").unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&backup).unwrap();
+        assert_ne!(after[..2], before[..2]);
+        assert_eq!(after[2..], before[2..]);
+        assert!(marked.to_string().contains("did not finish"), "{marked}");
+        assert!(
+            marked.to_string().contains(&marker.display().to_string()),
+            "{marked}"
+        );
+        assert!(swapped.to_string().contains("not signed by"), "{swapped}");
+        for error in [&marked, &swapped] {
+            assert_names_backup_not_reset(error, &backup);
+        }
+    }
+
+    #[test]
+    fn serving_refuses_a_mismatched_leaf_key_and_names_the_backup() {
+        let dir = fresh_dir("serve-mismatch");
+        let other = fresh_dir("serve-mismatch-other");
+        write_p256_set(&dir, "home.lan");
+        write_p256_set(&other, "home.lan");
+        let rotation = rotate_lan_in(&dir, "home.lan", false).unwrap();
+        std::fs::remove_file(dir.join("key.pem")).unwrap();
+        std::fs::copy(other.join("key.pem"), dir.join("key.pem")).unwrap();
+
+        let error = validate_certificates_for_serve_in(&dir, "home.lan").unwrap_err();
+
+        for path in [&dir, &other, &rotation.backup] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        assert!(error.to_string().contains("does not match"), "{error}");
+        assert_names_backup_not_reset(&error, &rotation.backup);
+    }
+
+    fn rotation_entries(name: &str) -> usize {
+        let prefix = format!("self-host-tls-{name}-{}.", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_rotation_marker_is_refused_without_touching_its_target() {
+        let dir = fresh_dir("marker-symlink");
+        let target = fresh_dir("marker-target");
+        write_p256_set(&dir, "home.lan");
+        std::fs::write(&target, "keep me\n").unwrap();
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        let before = read_set(&dir);
+
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+
+        let target_after = std::fs::read_to_string(&target).unwrap();
+        let after = read_set(&dir);
+        let entries = rotation_entries("marker-symlink");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.to_string().contains("is a symlink"), "{error}");
+        assert_eq!(target_after, "keep me\n");
+        assert_eq!(after, before);
+        assert_eq!(
+            entries, 1,
+            "only the symlinked marker exists beside the set"
+        );
+    }
+
+    #[test]
+    fn an_existing_rotation_marker_is_kept_and_blocks_a_new_rotation() {
+        let dir = fresh_dir("marker-existing");
+        write_p256_set(&dir, "home.lan");
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        let recorded = sibling(&dir, &format!("{BACKUP_PREFIX}1")).unwrap();
+        std::fs::write(&marker, format!("{}\n", recorded.display())).unwrap();
+        let before = read_set(&dir);
+
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+
+        let marked = std::fs::read_to_string(&marker).unwrap();
+        let after = read_set(&dir);
+        let entries = rotation_entries("marker-existing");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(marked, format!("{}\n", recorded.display()));
+        assert_eq!(after, before);
+        assert_eq!(entries, 1, "no backup or staging directory was left");
+        assert!(
+            error.to_string().contains(&marker.display().to_string()),
+            "{error}"
+        );
+        assert_names_backup_not_reset(&error, &recorded);
+    }
+
+    #[test]
+    fn a_marker_that_cannot_be_removed_reports_the_valid_new_set() {
+        let dir = fresh_dir("marker-clear");
+        write_p256_set(&dir, "home.lan");
+        let old = ca_sha256_fingerprint_in(&dir).unwrap();
+
+        fail_at(&["clear"]);
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let new = ca_sha256_fingerprint_in(&dir).unwrap();
+        let valid = validate_certificates_in(&dir, "home.lan");
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        let backup = rotation_backup(&dir).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&backup).unwrap();
+        let error = error.to_string();
+        assert!(valid.is_ok(), "{valid:?}");
+        assert!(error.contains("are valid"), "{error}");
+        for expected in [
+            old,
+            new,
+            backup.display().to_string(),
+            marker.display().to_string(),
+        ] {
+            assert!(error.contains(&expected), "{error}");
         }
     }
 

@@ -69,6 +69,7 @@ async fn rotate_lan(
         .get_state("dns_suffix")
         .await?
         .context("the Platform is not initialized; run 'self-host init'")?;
+    tls::validate_certificates_for_serve_in(certs, &suffix)?;
     let current = tls::ca_sha256_fingerprint_in(certs)?;
     println!("Rotate the LAN certificates in {}:", certs.display());
     println!("  cert.pem, key.pem: new P-384 certificate for *.{suffix} and {suffix}");
@@ -216,6 +217,32 @@ mod tests {
 
         assert_eq!(host.files(), before);
         assert_eq!(host.entries(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dry_run_refuses_a_symlinked_or_inconsistent_set() {
+        let host = Host::new("dry-run-broken").await;
+        let outside = host.root.join("key.pem");
+        std::fs::rename(host.certs.join("key.pem"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, host.certs.join("key.pem")).unwrap();
+
+        let symlinked = rotate_lan(&host.state, &host.certs, true, true)
+            .await
+            .unwrap_err();
+        std::fs::remove_file(host.certs.join("key.pem")).unwrap();
+        let missing = rotate_lan(&host.state, &host.certs, false, true)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{symlinked:#}").contains("is a symlink"),
+            "{symlinked:#}"
+        );
+        assert!(
+            format!("{missing:#}").contains("found 3 of 4"),
+            "{missing:#}"
+        );
     }
 
     #[tokio::test]

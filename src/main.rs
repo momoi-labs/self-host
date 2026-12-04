@@ -1996,6 +1996,8 @@ async fn serve_proxy(
     metrics: self_host::metrics::Metrics,
     store: FileStateStore,
 ) -> anyhow::Result<()> {
+    self_host::tls::validate_certificates_for_serve(&dns_suffix)
+        .context("check the LAN certificates")?;
     let certificates = self_host::certificates::CertificateManager::open(
         &file_store::state_dir().join("certificates"),
         &self_host::tls::cert_path(),
