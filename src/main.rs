@@ -1949,6 +1949,12 @@ async fn run_api_server(
     remove_legacy_system_network(docker.as_ref()).await;
 
     if let Ok(Some(dns_suffix)) = store.get_state("dns_suffix").await {
+        if let Err(error) = self_host::tls::validate_certificates_for_serve(&dns_suffix)
+            .context("check the LAN certificates")
+        {
+            tracing::error!("Platform stopped: {error:#}");
+            std::process::exit(1);
+        }
         let proxy = serve_proxy(
             dns_suffix,
             app.clone(),
@@ -1996,8 +2002,6 @@ async fn serve_proxy(
     metrics: self_host::metrics::Metrics,
     store: FileStateStore,
 ) -> anyhow::Result<()> {
-    self_host::tls::validate_certificates_for_serve(&dns_suffix)
-        .context("check the LAN certificates")?;
     let certificates = self_host::certificates::CertificateManager::open(
         &file_store::state_dir().join("certificates"),
         &self_host::tls::cert_path(),
