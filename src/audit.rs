@@ -572,9 +572,10 @@ fn action(method: &str, route: &str, body: &Value) -> Option<(&'static str, &'st
         ("POST", "/dns/records") => ("create", "dns-record"),
         ("PUT", "/dns/records/{name}/{type}") => ("configure", "dns-record"),
         ("DELETE", "/dns/records/{name}/{type}") => ("delete", "dns-record"),
-        ("PUT", "/settings") | ("PUT", "/certificates/acme") | ("DELETE", "/certificates/acme") => {
-            ("configure", "settings")
-        }
+        ("PUT", "/settings")
+        | ("PUT", "/certificates/acme")
+        | ("DELETE", "/certificates/acme")
+        | ("POST", "/certificates/renew") => ("configure", "settings"),
         _ => return None,
     })
 }

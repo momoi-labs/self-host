@@ -105,7 +105,11 @@ fn certificate_has_authority_key_identifier(path: &Path) -> Result<bool, TlsErro
     }))
 }
 
-fn validate_key_matches_certificate(key: &Path, certificate_spki: &[u8]) -> Result<(), TlsError> {
+fn validate_key_matches_certificate(
+    dir: &Path,
+    key: &Path,
+    certificate_spki: &[u8],
+) -> Result<(), TlsError> {
     let pem = std::fs::read_to_string(key).map_err(|e| {
         TlsError::ExistingCertificates(format!("cannot read {}: {e}", key.display()))
     })?;
@@ -113,15 +117,64 @@ fn validate_key_matches_certificate(key: &Path, certificate_spki: &[u8]) -> Resu
         TlsError::ExistingCertificates(format!("cannot parse {}: {e}", key.display()))
     })?;
     if key_pair.public_key_der() != certificate_spki {
-        return Err(TlsError::ExistingCertificates(format!(
-            "{} does not match its certificate; run 'self-host reset' to generate a consistent certificate set",
-            key.display()
-        )));
+        return Err(inconsistent(
+            dir,
+            format!("{} does not match its certificate", key.display()),
+            "; run 'self-host reset' to generate a consistent certificate set",
+        ));
+    }
+    Ok(())
+}
+
+fn inconsistent(dir: &Path, problem: String, reset_hint: &str) -> TlsError {
+    TlsError::ExistingCertificates(match rotation_backup(dir) {
+        Some(backup) => format!(
+            "{problem}; a LAN rotation left the previous set in {}: stop the Platform and copy {} from there into {}",
+            backup.display(),
+            LAN_FILES.join(", "),
+            dir.display()
+        ),
+        None => format!("{problem}{reset_hint}"),
+    })
+}
+
+fn rotation_backup(dir: &Path) -> Option<PathBuf> {
+    let marker = sibling(dir, ROTATION_MARKER).ok()?;
+    if let Ok(backup) = std::fs::read_to_string(&marker) {
+        return Some(PathBuf::from(backup.trim_end()));
+    }
+    let prefix = format!("{}.{BACKUP_PREFIX}", dir.file_name()?.to_string_lossy());
+    std::fs::read_dir(dir.parent()?)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let stamp = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .parse::<i128>()
+                .ok()?;
+            Some((stamp, entry.path()))
+        })
+        .max_by_key(|(stamp, _)| *stamp)
+        .map(|(_, path)| path)
+}
+
+fn reject_symlinks(dir: &Path) -> Result<(), TlsError> {
+    for path in std::iter::once(dir.to_path_buf()).chain(LAN_FILES.map(|name| dir.join(name))) {
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(TlsError::ExistingCertificates(format!(
+                "{} is a symlink; LAN certificate files must be regular files",
+                path.display()
+            )));
+        }
     }
     Ok(())
 }
 
 fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+    reject_symlinks(dir)?;
     let ca_cert = dir.join("ca.pem");
     let ca_key = dir.join("ca-key.pem");
     let cert = dir.join("cert.pem");
@@ -129,17 +182,20 @@ fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError
     let paths = [&ca_cert, &ca_key, &cert, &key];
     let existing = paths.iter().filter(|path| path.exists()).count();
     if existing != paths.len() {
-        return Err(TlsError::ExistingCertificates(format!(
-            "found {existing} of 4 required files; run 'self-host reset' before creating a new CA"
-        )));
+        return Err(inconsistent(
+            dir,
+            format!("found {existing} of 4 required files"),
+            "; run 'self-host reset' before creating a new CA",
+        ));
     }
 
     let _ = parse_certificate(&ca_cert)?;
     let leaf = parse_certificate(&cert)?;
     if !certificate_has_authority_key_identifier(&cert)? {
-        return Err(TlsError::ExistingCertificates(
-            "cert.pem has no Authority Key Identifier; run 'self-host reset' to prevent ambiguity with an older CA"
-                .into(),
+        return Err(inconsistent(
+            dir,
+            "cert.pem has no Authority Key Identifier".into(),
+            "; run 'self-host reset' to prevent ambiguity with an older CA",
         ));
     }
     let expected = [dns_suffix.to_string(), format!("*.{dns_suffix}")];
@@ -166,11 +222,9 @@ fn validate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError
     })?;
     leaf_x509
         .verify_signature(Some(ca_x509.public_key()))
-        .map_err(|e| {
-            TlsError::ExistingCertificates(format!("cert.pem was not signed by ca.pem: {e}"))
-        })?;
-    validate_key_matches_certificate(&ca_key, ca_x509.public_key().raw)?;
-    validate_key_matches_certificate(&key, leaf_x509.public_key().raw)?;
+        .map_err(|e| inconsistent(dir, format!("cert.pem was not signed by ca.pem: {e}"), ""))?;
+    validate_key_matches_certificate(dir, &ca_key, ca_x509.public_key().raw)?;
+    validate_key_matches_certificate(dir, &key, leaf_x509.public_key().raw)?;
 
     #[cfg(unix)]
     {
@@ -194,6 +248,7 @@ pub fn generate_certificates(dns_suffix: &str) -> Result<(), TlsError> {
 }
 
 pub fn generate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsError> {
+    reject_symlinks(dir)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| TlsError::ConfigWrite(format!("create certs directory: {e}")))?;
 
@@ -234,8 +289,7 @@ pub fn generate_certificates_in(dir: &Path, dns_suffix: &str) -> Result<(), TlsE
         .self_signed(&ca_key)
         .map_err(|e| TlsError::CertGenerationFailed(format!("generate CA cert: {e}")))?;
 
-    std::fs::write(&ca_cert_file, ca_cert.pem())
-        .map_err(|e| TlsError::ConfigWrite(format!("write CA cert: {e}")))?;
+    write_synced(&ca_cert_file, &ca_cert.pem())?;
     write_private_key(&ca_key_path, &ca_key.serialize_pem())?;
 
     write_leaf(dir, dns_suffix, &ca_cert, &ca_key, now)
@@ -318,6 +372,8 @@ fn sync_dir(dir: &Path) -> Result<(), TlsError> {
 }
 
 const LAN_FILES: [&str; 4] = ["ca.pem", "ca-key.pem", "cert.pem", "key.pem"];
+const BACKUP_PREFIX: &str = "before-rotation-";
+const ROTATION_MARKER: &str = "rotation-in-progress";
 
 #[derive(Debug)]
 pub struct LanRotation {
@@ -337,37 +393,79 @@ pub fn rotate_lan_in(
     dns_suffix: &str,
     include_ca: bool,
 ) -> Result<LanRotation, TlsError> {
+    reject_symlinks(dir)?;
     validate_certificates_in(dir, dns_suffix)?;
     let old_ca_fingerprint = ca_sha256_fingerprint_in(dir)?;
+    let parent = dir
+        .parent()
+        .ok_or_else(|| TlsError::ConfigWrite(format!("{} has no parent", dir.display())))?;
     let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
-    let backup = sibling(dir, &format!("before-rotation-{stamp}"))?;
+    let backup = sibling(dir, &format!("{BACKUP_PREFIX}{stamp}"))?;
     create_private_dir(&backup)?;
     copy_lan_files(dir, &backup)?;
-    if include_ca {
-        let staging = sibling(dir, &format!("rotation-staging-{stamp}"))?;
-        create_private_dir(&staging)?;
-        let staged = generate_certificates_in(&staging, dns_suffix)
-            .and_then(|()| validate_certificates_in(&staging, dns_suffix));
-        if let Err(error) = staged {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
-        }
-        let replaced = replace_lan_files(&staging, dir)
-            .and_then(|()| validate_certificates_in(dir, dns_suffix));
+    sync_dir(parent)?;
+
+    let staging = sibling(dir, &format!("rotation-staging-{stamp}"))?;
+    create_private_dir(&staging)?;
+    let staged = if include_ca {
+        generate_certificates_in(&staging, dns_suffix)
+            .and_then(|()| validate_certificates_in(&staging, dns_suffix))
+    } else {
+        copy_lan_files(dir, &staging).and_then(|()| reissue_leaf_in(&staging, dns_suffix))
+    };
+    if let Err(error) = staged {
         let _ = std::fs::remove_dir_all(&staging);
-        if let Err(error) = replaced {
-            copy_lan_files(&backup, dir)?;
-            return Err(error);
-        }
-    } else if let Err(error) = reissue_leaf_in(dir, dns_suffix) {
-        copy_lan_files(&backup, dir)?;
         return Err(error);
     }
+
+    let marker = sibling(dir, ROTATION_MARKER)?;
+    write_synced(&marker, &format!("{}\n", backup.display()))?;
+    sync_dir(parent)?;
+    let replaced =
+        replace_lan_files(&staging, dir).and_then(|()| validate_certificates_in(dir, dns_suffix));
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(error) = replaced {
+        if let Err(rollback) = failpoint("rollback").and_then(|()| copy_lan_files(&backup, dir)) {
+            return Err(TlsError::ConfigWrite(format!(
+                "{error}; restoring the previous set also failed: {rollback}; stop the Platform and copy {} from {} into {} by hand",
+                LAN_FILES.join(", "),
+                backup.display(),
+                dir.display()
+            )));
+        }
+        clear_marker(&marker, parent)?;
+        return Err(error);
+    }
+    clear_marker(&marker, parent)?;
     Ok(LanRotation {
         old_ca_fingerprint,
         new_ca_fingerprint: ca_sha256_fingerprint_in(dir)?,
         backup,
     })
+}
+
+fn clear_marker(marker: &Path, parent: &Path) -> Result<(), TlsError> {
+    std::fs::remove_file(marker)
+        .map_err(|e| TlsError::ConfigWrite(format!("remove {}: {e}", marker.display())))?;
+    sync_dir(parent)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAILPOINTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn failpoint(name: &str) -> Result<(), TlsError> {
+    if FAILPOINTS.with(|points| points.borrow().contains(&name)) {
+        return Err(TlsError::ConfigWrite(format!("{name} interrupted")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn failpoint(_: &str) -> Result<(), TlsError> {
+    Ok(())
 }
 
 fn sibling(dir: &Path, suffix: &str) -> Result<PathBuf, TlsError> {
@@ -408,7 +506,10 @@ fn copy_lan_files(from: &Path, to: &Path) -> Result<(), TlsError> {
 }
 
 fn replace_lan_files(from: &Path, to: &Path) -> Result<(), TlsError> {
-    for name in LAN_FILES {
+    for (index, name) in LAN_FILES.into_iter().enumerate() {
+        if index == 2 {
+            failpoint("replace")?;
+        }
         std::fs::rename(from.join(name), to.join(name))
             .map_err(|e| TlsError::ConfigWrite(format!("move {name}: {e}")))?;
     }
@@ -713,6 +814,180 @@ mod tests {
         assert!(error.to_string().contains("found 3 of 4"), "{error}");
         assert_eq!(before, after);
         assert_eq!(entries, 3);
+    }
+
+    async fn handshake(dir: &Path, trusted_ca: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        use std::sync::Arc;
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let chain: Vec<_> =
+            rustls_pemfile::certs(&mut std::fs::read(dir.join("cert.pem")).unwrap().as_slice())
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let key = rustls_pemfile::private_key(
+            &mut std::fs::read(dir.join("key.pem")).unwrap().as_slice(),
+        )
+        .unwrap()
+        .unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(pem::parse(trusted_ca).unwrap().into_contents().into())
+            .unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let served = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            acceptor.accept(stream).await.map(|_| ())
+        });
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let connected = tokio_rustls::TlsConnector::from(Arc::new(client))
+            .connect(
+                rustls::pki_types::ServerName::try_from("app.home.lan").unwrap(),
+                stream,
+            )
+            .await
+            .map(|connection| connection.get_ref().1.peer_certificates().unwrap()[0].to_vec());
+        let _ = served.await;
+        connected
+    }
+
+    #[tokio::test]
+    async fn a_reissued_p384_leaf_verifies_with_rustls_against_only_the_original_p256_ca() {
+        let dir = fresh_dir("rustls-chain");
+        let other = fresh_dir("rustls-other");
+        write_p256_set(&dir, "home.lan");
+        generate_certificates_in(&other, "home.lan").unwrap();
+        let original_ca = std::fs::read(dir.join("ca.pem")).unwrap();
+
+        let rotation = rotate_lan_in(&dir, "home.lan", false).unwrap();
+
+        let leaf = certificate_der(&dir.join("cert.pem")).unwrap();
+        let verified = handshake(&dir, &original_ca).await;
+        let refused = handshake(&dir, &std::fs::read(other.join("ca.pem")).unwrap()).await;
+        let curves = [curve(&dir.join("ca.pem")), curve(&dir.join("cert.pem"))];
+        for path in [&dir, &other, &rotation.backup] {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+        assert_eq!(curves, [P256, P384]);
+        assert_eq!(verified.unwrap(), leaf);
+        assert!(refused.is_err(), "an unrelated CA must not verify the leaf");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_lan_files_are_refused_before_anything_changes() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let real = fresh_dir("symlink-real");
+        let linked = fresh_dir("symlink-dir");
+        write_p256_set(&real, "home.lan");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&real, &linked).unwrap();
+        let through_dir = [
+            validate_certificates_in(&linked, "home.lan").unwrap_err(),
+            rotate_lan_in(&linked, "home.lan", false).unwrap_err(),
+        ];
+        let dir_mode = mode(&real);
+
+        let files = fresh_dir("symlink-files");
+        write_p256_set(&files, "home.lan");
+        let before = read_set(&files);
+        let outside = real.join("key.pem");
+        std::fs::remove_file(files.join("key.pem")).unwrap();
+        symlink(&outside, files.join("key.pem")).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let through_file = [
+            validate_certificates_in(&files, "home.lan").unwrap_err(),
+            rotate_lan_in(&files, "home.lan", true).unwrap_err(),
+        ];
+        let outside_mode = mode(&outside);
+        let after = read_set(&files);
+        let entries = std::fs::read_dir(files.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with(&format!(
+                    "self-host-tls-symlink-files-{}.",
+                    std::process::id()
+                ))
+            })
+            .count();
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::remove_dir_all(&real).unwrap();
+        std::fs::remove_dir_all(&files).unwrap();
+        for error in through_dir.iter().chain(&through_file) {
+            assert!(error.to_string().contains("is a symlink"), "{error}");
+        }
+        assert_eq!(dir_mode, 0o755);
+        assert_eq!(outside_mode, 0o644);
+        assert_eq!(after[..3], before[..3]);
+        assert_eq!(entries, 0, "no backup or staging directory was created");
+    }
+
+    fn fail_at(points: &[&'static str]) {
+        FAILPOINTS.with(|failpoints| *failpoints.borrow_mut() = points.to_vec());
+    }
+
+    #[test]
+    fn an_interrupted_swap_is_rolled_back_from_the_backup() {
+        let dir = fresh_dir("rollback");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        fail_at(&["replace"]);
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let after = read_set(&dir);
+        let valid = validate_certificates_in(&dir, "home.lan");
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap().exists();
+        let backup = rotation_backup(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&backup).unwrap();
+        assert!(error.to_string().contains("replace interrupted"), "{error}");
+        assert_eq!(after, before);
+        assert!(valid.is_ok(), "{valid:?}");
+        assert!(!marker);
+    }
+
+    #[test]
+    fn a_failed_rollback_keeps_the_marker_and_points_at_the_backup_not_at_reset() {
+        let dir = fresh_dir("rollback-failed");
+        write_p256_set(&dir, "home.lan");
+        let before = read_set(&dir);
+
+        fail_at(&["replace", "rollback"]);
+        let error = rotate_lan_in(&dir, "home.lan", true).unwrap_err();
+        fail_at(&[]);
+
+        let backup = rotation_backup(&dir).unwrap();
+        let backed_up = read_set(&backup);
+        let marker = sibling(&dir, ROTATION_MARKER).unwrap();
+        let marked = std::fs::read_to_string(&marker).unwrap();
+        let invalid = validate_certificates_in(&dir, "home.lan").unwrap_err();
+        std::fs::remove_file(&marker).unwrap();
+        let newest = validate_certificates_in(&dir, "home.lan").unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&backup).unwrap();
+        let error = error.to_string();
+        assert!(error.contains("replace interrupted"), "{error}");
+        assert!(error.contains("rollback interrupted"), "{error}");
+        assert!(error.contains(&backup.display().to_string()), "{error}");
+        assert_eq!(backed_up, before);
+        assert_eq!(marked.trim_end(), backup.display().to_string());
+        for invalid in [invalid, newest] {
+            let invalid = invalid.to_string();
+            assert!(invalid.contains(&backup.display().to_string()), "{invalid}");
+            assert!(!invalid.contains("self-host reset"), "{invalid}");
+        }
     }
 
     #[test]

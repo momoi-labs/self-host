@@ -56,6 +56,9 @@ async fn rotate_lan(
     include_ca: bool,
     dry_run: bool,
 ) -> anyhow::Result<()> {
+    if !state.join(self_host::file_store::DB_FILE).exists() {
+        anyhow::bail!("the Platform is not initialized; run 'self-host init'");
+    }
     let store = if dry_run {
         FileStateStore::read_only(state)?
     } else {
@@ -95,6 +98,15 @@ async fn rotate_lan(
         println!("Run 'self-host trust-ca' again on every device that trusts the LAN CA.");
     }
     println!("Start the Platform to serve the new certificates.");
+    println!(
+        "{} holds the previous private keys{}. Remove it once the new certificates work.",
+        rotation.backup.display(),
+        if include_ca {
+            ", including ca-key.pem"
+        } else {
+            ""
+        }
+    );
     drop(store);
     Ok(())
 }
@@ -209,6 +221,25 @@ mod tests {
 
         assert_eq!(host.files(), before);
         assert_eq!(host.entries(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_uninitialized_host_is_refused_without_creating_state() {
+        let host = Host::new("uninitialized").await;
+        std::fs::remove_dir_all(&host.state).unwrap();
+        let before = host.files();
+
+        let error = rotate_lan(&host.state, &host.certs, false, false)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("not initialized"),
+            "{error:#}"
+        );
+        assert!(!host.state.exists());
+        assert_eq!(host.files(), before);
+        assert_eq!(host.entries(), 1);
     }
 
     #[tokio::test]
