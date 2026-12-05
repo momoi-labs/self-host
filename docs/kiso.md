@@ -5,8 +5,8 @@ contracts own the shared rules.
 
 ## Contracts
 
-- Packages in `console/`: `@momoi-labs/kiso-react` 0.37.0 and
-  `@momoi-labs/kiso` 1.15.0, resolved in `console/package-lock.json`.
+- Packages in `console/`: `@momoi-labs/kiso-react` 0.39.0 and
+  `@momoi-labs/kiso` 1.17.0, resolved in `console/package-lock.json`.
 - Contracts: `console/node_modules/@momoi-labs/kiso/kiso/`. Start at `AGENTS.md`.
 
 ## Paths
@@ -28,7 +28,7 @@ rules. All entry points use it.
 | Component | Purpose |
 | --- | --- |
 | `Shell` | The console's `ConsoleShell`: navigation, breadcrumb, the health status with the version, and the account menu |
-| `BrandSymbol`, `Lockup` | The self-host brand: the lockup alone in the sidebar bar (`shellLayout`), the symbol as the rail's `brandMark` and in the phone header, and the lockup with the origin in the login brand row. The sidebar bar and the brand inset are Kiso's `shellLayout`; the console removes its stripe (see the exceptions). The lockup's torii is the rail mark's size (`--size-control-sm`), so the torii does not move or resize on collapse. One drawing per theme. The console always shows the terminal prompt; only the favicon files are the torii alone |
+| `BrandSymbol`, `Lockup` | The self-host brand: the lockup alone in the sidebar bar (`shellLayout`), the symbol as the rail's `brandMark` and in the phone header, and the lockup with the origin in the login brand row. The sidebar bar and the brand inset are Kiso's `shellLayout`, with `data-brand-stripe="none"`. The lockup's torii is the rail mark's size (`--size-control-sm`), so the torii does not move or resize on collapse. One drawing per theme. The console always shows the terminal prompt; only the favicon files are the torii alone |
 | `AppForm`, `NativeAppForm`, `PostgresFields` | Application and database configuration |
 | `CustomImageEditor`, `EnvironmentEditor` | Image and virtual machine configuration |
 | `Glance` | Detail-page metrics |
@@ -97,22 +97,24 @@ Other components above live in `console/src/components/`.
   `console/tests/appearance.test.mjs` records the selected values.
 - Default to light. A saved light, dark or system selection takes precedence
   before first paint. System removes `data-theme` and follows the OS.
-- Use the stone accent, the warm neutral, the accent as primary, Inter,
-  sans technical text, flat controls, continuous progress, no panel labels,
-  the default presentation, the default shell with automatic outer chrome, a
-  separate brand bar, a default-size header, full page width and start
-  alignment. The console uses the default header variant. Login and setup
-  keep the floating header, because they have no sidebar.
+- Use the stone accent, the snes neutral, the accent as primary, Inter,
+  mono technical text, flat controls, segmented progress, no panel labels,
+  the default presentation, the default shell with automatic outer chrome,
+  surface chrome tone, a separate brand bar with no brand stripe, a
+  default-size header, full page width and start alignment. The console uses
+  the default header variant. Login and setup keep the floating header,
+  because they have no sidebar.
 - The DNS suffix is the breadcrumb root and links to the console
   home. Without a suffix the root reads "Console". Below 700px the
   breadcrumb shows only the current page. The lockup stands alone, with no
   suffix under it.
-- Use solid square frames, medium corners, a soft shadow and corner ticks on
-  the outermost panel only, solid panels and a quiet solid background. A
-  panel inside another panel never casts a shadow and never draws ticks.
-  `data-shadow-scope="first"` scopes the shadow. Kiso has no such scope for
-  corner marks, so `console.css` sets `--corner-mark: 0` on a panel inside a
-  panel.
+- Use solid rounded frames across panels and controls (`data-frame-scope="all"`),
+  small corners, no shadows, medium bracket corner marks on the outermost
+  panel with sheet clearance, solid panels and a quiet guides background. A
+  panel inside another panel never casts a shadow and never draws corner
+  marks. `data-shadow-scope="first"` scopes the shadow. Kiso has no such
+  scope for corner marks, so `console.css` sets `--corner-mark: 0` on a
+  panel inside a panel.
 - A `Diagram` sets its own look: solid border, small rounded corners, no
   corner marks, quiet crosses, orthogonal edges and the `stealth` arrowhead. It
   keeps `direction="right"`. `direction="grid"` needs bands of columns and
@@ -120,7 +122,7 @@ Other components above live in `console/src/components/`.
 - `.app-diagram` follows the theme. Its canvas sits one step below the page
   (`#ebe8e3` light, `#1a1917` dark) with Kiso's quiet cross pattern, and its
   nodes use the card color. The colors stay in the Stone hue.
-- Use the series chart palette, straight chart lines, no chart fill, the standard chart layout and
+- Use the mono chart palette, straight chart lines, no chart fill, the standard chart layout and
   table legends. Keep existing product-specific chart legend visibility.
 - The shell is `ConsoleShell`: a collapsible sidebar with the toggle in the
   header, before the breadcrumb. From 700px to 1023px the navigation opens
@@ -250,7 +252,6 @@ These map the existing screens. They do not certify a full contract audit.
 | --- | --- | --- | --- |
 | `.list-filters` below 560px, `console.css` | The search and the select each take a full row. | The search and the select share one 36px row. Clear filters wraps to a second row. | The Operator compares every list with the Kiso CRUD list, whose filter row is one line at 390px. |
 | `.app-diagram`, `console.css` | Use the theme palette. | A recessed Stone canvas and card-colored nodes, per theme. | Graphite did not match the Stone page; the user chose the theme-following variant on 2026-11-27. |
-| `.app-shell`, `console.css` | `shellLayout` draws a 2px primary stripe under the sidebar brand. | `--app-shell-brand-stripe: 0px`; the 1px border stays. | The user judged the dark stripe heavy on the Stone page on 2026-11-27. |
 
 Existing contract gaps are not approved exceptions.
 

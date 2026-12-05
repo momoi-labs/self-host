@@ -85,7 +85,7 @@ button.health-link:not(:disabled):hover > span:not(.dot) { text-decoration: unde
 .page { grid-auto-rows: max-content; }
 .page > .between:has(> .page-header) > .page-header { padding-block: 0; }
 .page > .between:has(> .page-header):has(> .lifecycle) { align-items: center; }
-.page > .between:has(> .page-header) + .alert-loud { margin-block-start: calc(-1 * var(--spacing-lg)); }
+.page > .between:has(> .page-header) + .alert-loud { margin-block-start: calc(var(--spacing-sm) - (var(--presentation-section-gap) + var(--appearance-sheet, 0) * (var(--presentation-grid-gap) - var(--presentation-section-gap)))); }
 
 .failure-story-head {
   display: flex;
@@ -763,4 +763,3 @@ button.group-line:hover .group-name > .mono { text-decoration: underline; }
 .pin-card-print { overflow-wrap: anywhere; }
 .pin-card-actions { flex-wrap: wrap; gap: var(--spacing-sm); }
 .pin-card-actions > .check { margin-inline-end: auto; }
-.app-shell { --app-shell-brand-stripe: 0px; }
