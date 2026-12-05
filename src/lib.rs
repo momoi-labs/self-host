@@ -73,6 +73,34 @@ use environments::{Environments, VmRuntime};
 use routes::RouteStore;
 use store::StateStore;
 
+/// How the daemon serves the console.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConsoleMode {
+    /// Serve the console on `console.<dns-suffix>` (and its legacy `admin.`
+    /// alias), on loopback, and over the tailnet name when Tailscale HTTPS is
+    /// configured.
+    #[default]
+    Default,
+    /// `--no-console`: disable the web console completely. Console pages,
+    /// browser passkey login, `console.<dns-suffix>` / `admin.<dns-suffix>`,
+    /// and HTTP `/setup` are not served. Applications, loopback API and
+    /// tailnet MCP/API keep working.
+    Disabled,
+    /// `--tailnet-console`: serve the console only on this Host's Tailscale
+    /// name (`https://<host>.<tailnet>.ts.net`), disabling the public
+    /// `console.<dns-suffix>` / `admin.<dns-suffix>` and HTTP `/setup` routes
+    /// and binding passkeys to the tailnet origin automatically.
+    TailnetOnly,
+}
+
+/// Console serving mode and optional pinned canonical origin (used by
+/// `--tailnet-console`).
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleConfig {
+    pub mode: ConsoleMode,
+    pub origin: Option<account::Canonical>,
+}
+
 #[derive(Clone)]
 struct AppState<S: StateStore> {
     store: S,
@@ -88,6 +116,8 @@ struct AppState<S: StateStore> {
     tasks: Arc<tasks::Scheduler>,
     volume_sizes: Arc<postgres::VolumeSizes>,
     account: Arc<account::Ceremonies>,
+    /// Canonical console origin pinned by `--tailnet-console`.
+    console_origin: Option<account::Canonical>,
     /// `--audit-events-max-age`, when the daemon was started with it. Pins the
     /// retention over the Operator's setting (ADR-0027).
     audit_events_max_age_flag: Option<std::time::Duration>,
@@ -128,6 +158,29 @@ pub fn build_app_with_vm_runtime<S: StateStore>(
         vm_runtime,
         zone,
         None,
+        ConsoleConfig::default(),
+        Arc::new(native::lifecycle::HostRuntime::default()),
+    )
+    .0
+}
+
+/// Builds the API with an explicit [`ConsoleConfig`] for isolated testing.
+pub fn build_app_with_console<S: StateStore>(
+    store: S,
+    docker: Arc<dyn DockerRuntime>,
+    routes: Arc<dyn RouteStore>,
+    metrics: metrics::Metrics,
+    console: ConsoleConfig,
+) -> Router {
+    build_platform_with_native(
+        store,
+        docker,
+        routes,
+        metrics,
+        Arc::new(vms::LimaRuntime::default()),
+        Arc::new(dns_records::UnservedZone),
+        None,
+        console,
         Arc::new(native::lifecycle::HostRuntime::default()),
     )
     .0
@@ -136,6 +189,7 @@ pub fn build_app_with_vm_runtime<S: StateStore>(
 /// Builds the API the way `serve` does: the tasks a restart interrupted are
 /// failed and the ones it never started are queued again before the first
 /// request can add to them. `audit_events_max_age_flag` is `--audit-events-max-age`.
+#[allow(clippy::too_many_arguments)]
 pub async fn boot_app_with_vm_runtime<S: StateStore>(
     store: S,
     docker: Arc<dyn DockerRuntime>,
@@ -144,6 +198,7 @@ pub async fn boot_app_with_vm_runtime<S: StateStore>(
     vm_runtime: Arc<dyn VmRuntime>,
     zone: Arc<dyn dns_records::Zone>,
     audit_events_max_age_flag: Option<std::time::Duration>,
+    console: ConsoleConfig,
 ) -> Router {
     let (router, state) = build_platform_with_native(
         store,
@@ -153,6 +208,7 @@ pub async fn boot_app_with_vm_runtime<S: StateStore>(
         vm_runtime,
         zone,
         audit_events_max_age_flag,
+        console,
         Arc::new(native::lifecycle::HostRuntime::default()),
     );
     if let Err(error) =
@@ -184,6 +240,7 @@ pub async fn boot_app_with_native_runtime<S: StateStore>(
         Arc::new(vms::LimaRuntime::default()),
         Arc::new(dns_records::UnservedZone),
         None,
+        ConsoleConfig::default(),
         native,
     );
     if let Err(error) =
@@ -214,6 +271,7 @@ fn build_platform<S: StateStore>(
         vm_runtime,
         zone,
         audit_events_max_age_flag,
+        ConsoleConfig::default(),
         Arc::new(native::lifecycle::HostRuntime::default()),
     )
 }
@@ -227,10 +285,12 @@ fn build_platform_with_native<S: StateStore>(
     vm_runtime: Arc<dyn VmRuntime>,
     zone: Arc<dyn dns_records::Zone>,
     audit_events_max_age_flag: Option<std::time::Duration>,
+    console: ConsoleConfig,
     native: Arc<dyn native::lifecycle::NativeRuntime>,
 ) -> (Router, AppState<S>) {
     let state = AppState {
         audit_events_max_age_flag,
+        console_origin: console.origin,
         audit: Arc::new(audit::Journal::default()),
         store,
         docker,
@@ -453,20 +513,24 @@ fn build_platform_with_native<S: StateStore>(
         .with_state(state.clone())
         .merge(mcp_routes);
 
-    let account_routes = Router::new()
-        .route("/account/status", get(account::status::<S>))
-        .route("/account/setup/start", post(account::setup_start::<S>))
-        .route("/account/setup/finish", post(account::setup_finish::<S>))
-        .route("/account/login/start", post(account::login_start::<S>))
-        .route("/account/login/finish", post(account::login_finish::<S>))
-        .route("/account/logout", post(account::logout::<S>))
-        .route("/account/recover", post(account::recover::<S>))
-        .with_state(state.clone());
-
-    let router = console::console_router()
-        .merge(account_routes)
+    let mut router = Router::new();
+    if console.mode != ConsoleMode::Disabled {
+        let account_routes = Router::new()
+            .route("/account/status", get(account::status::<S>))
+            .route("/account/setup/start", post(account::setup_start::<S>))
+            .route("/account/setup/finish", post(account::setup_finish::<S>))
+            .route("/account/login/start", post(account::login_start::<S>))
+            .route("/account/login/finish", post(account::login_finish::<S>))
+            .route("/account/logout", post(account::logout::<S>))
+            .route("/account/recover", post(account::recover::<S>))
+            .with_state(state.clone());
+        router = router
+            .merge(console::console_router())
+            .merge(account_routes)
+            .merge(source_callback_router(source::private_root()));
+    }
+    let router = router
         .merge(public_ca_router(tls::ca_cert_path()))
-        .merge(source_callback_router(source::private_root()))
         .merge(api_routes)
         .layer(middleware::from_fn(logging::http_request_middleware));
     (router, state)
@@ -3398,13 +3462,11 @@ async fn require_api_key<S: StateStore>(
                 }
             }
         }
-        None => {
-            match account::authenticate_session(&state.store, req.headers(), req.method()).await {
-                Ok(Some(principal)) => principal,
-                Ok(None) => return unauthorized("invalid api key"),
-                Err(refused) => return refused.into_response(),
-            }
-        }
+        None => match account::authenticate_session(&state, req.headers(), req.method()).await {
+            Ok(Some(principal)) => principal,
+            Ok(None) => return unauthorized("invalid api key"),
+            Err(refused) => return refused.into_response(),
+        },
     };
     principal.via = via;
 

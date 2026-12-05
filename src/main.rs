@@ -129,6 +129,20 @@ enum Command {
         /// already has something on port 53.
         #[arg(long)]
         no_dns: bool,
+        /// Disable the web console completely. Console pages, passkey login,
+        /// `console.<dns-suffix>`, `admin.<dns-suffix>` and the HTTP `/setup`
+        /// page are not served. Applications, the loopback Operator API on
+        /// port 3721 and tailnet agent access keep working.
+        #[arg(long, conflicts_with = "tailnet_console")]
+        no_console: bool,
+        /// Serve the console only on this Host's Tailscale name
+        /// (`https://<host>.<tailnet>.ts.net`). Disables `console.<dns-suffix>`,
+        /// `admin.<dns-suffix>` and the HTTP `/setup` page on the proxy, refuses
+        /// non-tailnet peers, and binds passkeys to the tailnet origin
+        /// automatically. Requires Tailscale with MagicDNS and HTTPS
+        /// certificates enabled.
+        #[arg(long, conflicts_with = "no_console")]
+        tailnet_console: bool,
         /// How long audit history is kept, as `30d`, `36h` or `90m`. Given
         /// here it pins the value over the console's setting, the way a
         /// command-line option outranks ALTER SYSTEM in PostgreSQL. Without
@@ -513,13 +527,18 @@ async fn main() {
             monitoring_collect_interval,
             monitoring_max_age,
             no_dns,
+            no_console,
+            tailnet_console,
             audit_events_max_age,
             port,
         }) => {
+            let console_mode = console_mode_from_flags(no_console, tailnet_console);
             // The two flags only mean something together, so they are checked
             // against each other here rather than one value at a time.
             match self_host::metrics::Window::new(monitoring_collect_interval, monitoring_max_age) {
-                Ok(window) => run_server(window, no_dns, audit_events_max_age, port).await,
+                Ok(window) => {
+                    run_server(window, no_dns, console_mode, audit_events_max_age, port).await
+                }
                 Err(error) => {
                     eprintln!("error: {error}");
                     std::process::exit(2);
@@ -527,7 +546,14 @@ async fn main() {
             }
         }
         None => {
-            run_server(self_host::metrics::Window::default(), false, None, None).await;
+            run_server(
+                self_host::metrics::Window::default(),
+                false,
+                self_host::ConsoleMode::Default,
+                None,
+                None,
+            )
+            .await;
         }
     }
 }
@@ -1814,9 +1840,19 @@ fn parse_audit_events_max_age(text: &str) -> Result<std::time::Duration, String>
     Ok(value)
 }
 
+fn console_mode_from_flags(no_console: bool, tailnet_console: bool) -> self_host::ConsoleMode {
+    match (no_console, tailnet_console) {
+        (true, false) => self_host::ConsoleMode::Disabled,
+        (false, true) => self_host::ConsoleMode::TailnetOnly,
+        (false, false) => self_host::ConsoleMode::Default,
+        (true, true) => unreachable!("--no-console and --tailnet-console conflict in clap"),
+    }
+}
+
 async fn run_server(
     window: self_host::metrics::Window,
     no_dns: bool,
+    console_mode: self_host::ConsoleMode,
     audit_events_max_age: Option<std::time::Duration>,
     port: Option<u16>,
 ) {
@@ -1837,6 +1873,7 @@ async fn run_server(
             run_api_server(
                 metrics.clone(),
                 Arc::new(self_host::dns_records::UnservedZone),
+                console_mode,
                 audit_events_max_age,
                 port,
             )
@@ -1850,7 +1887,7 @@ async fn run_server(
                 result?;
                 anyhow::bail!("DNS server stopped unexpectedly");
             }
-            () = run_api_server(metrics.clone(), Arc::new(zone), audit_events_max_age, port) => Ok::<(), anyhow::Error>(()),
+            () = run_api_server(metrics.clone(), Arc::new(zone), console_mode, audit_events_max_age, port) => Ok::<(), anyhow::Error>(()),
         }
     }
     .await;
@@ -1860,9 +1897,55 @@ async fn run_server(
     }
 }
 
+struct PreloadedTailnet {
+    name: String,
+    chain: String,
+    key: String,
+    origin: self_host::account::Canonical,
+}
+
+async fn prepare_tailnet_console() -> anyhow::Result<PreloadedTailnet> {
+    let Some(name) = self_host::tailnet::status()
+        .await
+        .and_then(|status| status.name)
+    else {
+        anyhow::bail!(
+            "--tailnet-console requires Tailscale with MagicDNS and HTTPS certificates enabled. Enable HTTPS in your Tailscale admin console and run 'sudo tailscale set --operator=$USER'"
+        );
+    };
+    let https_port = env_port("SELF_HOST_PROXY_HTTPS_PORT", 443);
+    let origin = self_host::account::canonical_for_host(&name, https_port)
+        .ok_or_else(|| anyhow::anyhow!("tailnet name '{name}' is not a valid HTTPS host"))?;
+    let (chain, key) =
+        self_host::tailnet::issue_certificate(&name, &file_store::state_dir().join("tailnet"))
+            .await
+            .with_context(|| {
+                format!(
+                    "obtain a Tailscale HTTPS certificate for {name} (run 'sudo tailscale set --operator=$USER' if permission was denied)"
+                )
+            })?;
+    if let Ok(existing) = std::env::var(self_host::account::CONSOLE_ORIGIN_ENV)
+        && !existing.is_empty()
+        && existing != origin.origin_text()
+    {
+        tracing::warn!(
+            "ignoring {}={existing} because --tailnet-console pins the console to {}",
+            self_host::account::CONSOLE_ORIGIN_ENV,
+            origin.origin_text()
+        );
+    }
+    Ok(PreloadedTailnet {
+        name,
+        chain,
+        key,
+        origin,
+    })
+}
+
 async fn run_api_server(
     metrics: self_host::metrics::Metrics,
     zone: Arc<dyn self_host::dns_records::Zone>,
+    console_mode: self_host::ConsoleMode,
     audit_events_max_age: Option<std::time::Duration>,
     port: Option<u16>,
 ) {
@@ -1934,15 +2017,53 @@ async fn run_api_server(
         metrics.clone(),
     );
 
-    if let Ok(Some(dns_suffix)) = store.get_state("dns_suffix").await {
-        info!("console: https://console.{dns_suffix}");
-        #[cfg(target_os = "linux")]
-        if let Ok(Some(host_ip)) = store.get_state("host_ip").await
-            && let Err(error) = self_host::host_dns::check(&dns_suffix, &host_ip).await
-        {
-            tracing::warn!("Host DNS is not ready: {error}. Run 'self-host setup-dns'.");
+    let dns_suffix = store.get_state("dns_suffix").await.ok().flatten();
+    let preloaded_tailnet = if console_mode == self_host::ConsoleMode::TailnetOnly {
+        if dns_suffix.is_none() {
+            tracing::error!(
+                "Platform stopped: --tailnet-console requires an initialized Platform; run 'self-host init' first"
+            );
+            std::process::exit(1);
+        }
+        match prepare_tailnet_console().await {
+            Ok(tailnet) => Some(tailnet),
+            Err(error) => {
+                tracing::error!("Platform stopped: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    match console_mode {
+        self_host::ConsoleMode::Default => {
+            if let Some(ref dns_suffix) = dns_suffix {
+                info!("console: https://console.{dns_suffix}");
+            }
+        }
+        self_host::ConsoleMode::Disabled => {
+            info!("console: disabled (--no-console)");
+        }
+        self_host::ConsoleMode::TailnetOnly => {
+            if let Some(ref tailnet) = preloaded_tailnet {
+                info!("console: {} (tailnet only)", tailnet.origin.console_url());
+            }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    if let Some(ref dns_suffix) = dns_suffix
+        && let Ok(Some(host_ip)) = store.get_state("host_ip").await
+        && let Err(error) = self_host::host_dns::check(dns_suffix, &host_ip).await
+    {
+        tracing::warn!("Host DNS is not ready: {error}. Run 'self-host setup-dns'.");
+    }
+
+    let console_config = self_host::ConsoleConfig {
+        mode: console_mode,
+        origin: preloaded_tailnet.as_ref().map(|t| t.origin.clone()),
+    };
 
     let app = self_host::boot_app_with_vm_runtime(
         store.clone(),
@@ -1952,6 +2073,7 @@ async fn run_api_server(
         vm_runtime.clone(),
         zone,
         audit_events_max_age,
+        console_config,
     )
     .await;
 
@@ -1961,7 +2083,7 @@ async fn run_api_server(
     release_ports_from_legacy_proxy(docker.as_ref()).await;
     remove_legacy_system_network(docker.as_ref()).await;
 
-    if let Ok(Some(dns_suffix)) = store.get_state("dns_suffix").await {
+    if let Some(dns_suffix) = dns_suffix {
         if let Err(error) = self_host::tls::validate_certificates_for_serve(&dns_suffix)
             .context("check the LAN certificates")
         {
@@ -1970,6 +2092,8 @@ async fn run_api_server(
         }
         let proxy = serve_proxy(
             dns_suffix,
+            console_mode,
+            preloaded_tailnet,
             app.clone(),
             table,
             metrics.clone(),
@@ -2010,6 +2134,8 @@ async fn run_api_server(
 /// listener instead of one per Host.
 async fn serve_proxy(
     dns_suffix: String,
+    console_mode: self_host::ConsoleMode,
+    preloaded_tailnet: Option<PreloadedTailnet>,
     admin_router: axum::Router,
     table: self_host::proxy::RouteTable,
     metrics: self_host::metrics::Metrics,
@@ -2028,7 +2154,8 @@ async fn serve_proxy(
         bind_ip: std::net::IpAddr::from([0, 0, 0, 0]),
         https_port: env_port("SELF_HOST_PROXY_HTTPS_PORT", 443),
         http_port: env_port("SELF_HOST_PROXY_HTTP_PORT", 80),
-        console_hostname: format!("console.{dns_suffix}"),
+        console_hostname: matches!(console_mode, self_host::ConsoleMode::Default)
+            .then(|| format!("console.{dns_suffix}")),
     };
     let ports = format!("{} and {}", config.https_port, config.http_port);
 
@@ -2038,12 +2165,23 @@ async fn serve_proxy(
         .with_certificate_resolver(certificates.resolver())
         .with_challenge_router(certificates.challenge_router());
 
-    let tailnet_renewal = match serve_tailnet_name(&certificates).await {
+    let tailnet_name = match preloaded_tailnet {
+        Some(tailnet) => {
+            certificates.install_tailnet(&tailnet.name, &tailnet.chain, &tailnet.key)?;
+            info!("agents reach this Host at https://{}", tailnet.name);
+            Some(tailnet.name)
+        }
+        None => serve_tailnet_name(&certificates).await,
+    };
+
+    let tailnet_renewal = match tailnet_name {
         Some(name) => {
-            bound = bound.with_tailnet(
-                name.clone(),
-                std::sync::Arc::new(self_host::tailnet::WhoIs::default()),
-            );
+            bound = bound
+                .with_tailnet(
+                    name.clone(),
+                    std::sync::Arc::new(self_host::tailnet::WhoIs::default()),
+                )
+                .with_tailnet_peer_check(console_mode != self_host::ConsoleMode::Default);
             let certificates = certificates.clone();
             Some(tokio::spawn(async move {
                 let mut interval =
@@ -2379,6 +2517,57 @@ mod tests {
             panic!("expected serve");
         };
         assert!(no_dns);
+    }
+
+    #[test]
+    fn serve_supports_no_console_and_tailnet_console_mutually_exclusively() {
+        let Some(Command::Serve {
+            no_console,
+            tailnet_console,
+            ..
+        }) = Cli::try_parse_from(["self-host", "serve"]).unwrap().command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            console_mode_from_flags(no_console, tailnet_console),
+            self_host::ConsoleMode::Default
+        );
+
+        let Some(Command::Serve {
+            no_console,
+            tailnet_console,
+            ..
+        }) = Cli::try_parse_from(["self-host", "serve", "--no-console"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            console_mode_from_flags(no_console, tailnet_console),
+            self_host::ConsoleMode::Disabled
+        );
+
+        let Some(Command::Serve {
+            no_console,
+            tailnet_console,
+            ..
+        }) = Cli::try_parse_from(["self-host", "serve", "--tailnet-console"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(
+            console_mode_from_flags(no_console, tailnet_console),
+            self_host::ConsoleMode::TailnetOnly
+        );
+
+        assert!(
+            Cli::try_parse_from(["self-host", "serve", "--no-console", "--tailnet-console",])
+                .is_err()
+        );
     }
 
     /// Two Platforms on one machine, for testing: each its own data

@@ -117,7 +117,7 @@ pub(crate) async fn upgrade<S: StateStore>(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session = match crate::account::upgrade_session(&state.store, &headers).await {
+    let session = match crate::account::upgrade_session(&state, &headers).await {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };
@@ -133,7 +133,7 @@ pub(crate) async fn upgrade_environment<S: StateStore>(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session = match crate::account::upgrade_session(&state.store, &headers).await {
+    let session = match crate::account::upgrade_session(&state, &headers).await {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };
@@ -150,7 +150,7 @@ pub(crate) async fn upgrade_host<S: StateStore>(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session = match crate::account::upgrade_session(&state.store, &headers).await {
+    let session = match crate::account::upgrade_session(&state, &headers).await {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };

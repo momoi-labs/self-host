@@ -990,6 +990,7 @@ async fn boot_recovered(state: &Path, docker: FakeDocker) -> (Router, FileStateS
         Arc::new(self_host::vms::LimaRuntime::default()),
         Arc::new(self_host::dns_records::UnservedZone),
         None,
+        self_host::ConsoleConfig::default(),
     )
     .await;
     (app, store)

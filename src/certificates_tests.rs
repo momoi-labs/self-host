@@ -622,7 +622,7 @@ impl Fixture {
                 bind_ip: "127.0.0.1".parse().unwrap(),
                 https_port: 0,
                 http_port: 0,
-                console_hostname: "console.home.lan".into(),
+                console_hostname: Some("console.home.lan".into()),
             },
             Router::new().route("/", get(|| async { "management" })),
             table,

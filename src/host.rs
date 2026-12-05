@@ -111,7 +111,7 @@ pub(crate) async fn upgrade<S: StateStore>(
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session = match crate::account::upgrade_session(&state.store, &headers).await {
+    let session = match crate::account::upgrade_session(&state, &headers).await {
         Ok(session) => session,
         Err(refused) => return refused.into_response(),
     };

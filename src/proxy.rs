@@ -472,13 +472,16 @@ pub struct ProxyConfig {
     pub https_port: u16,
     pub http_port: u16,
     /// `console.<suffix>`, dispatched to `admin_router` with no proxy hop.
-    pub console_hostname: String,
+    /// `None` disables `console.<suffix>`, its legacy `admin.` alias, and the
+    /// HTTP `/setup` listener (used by `--no-console` and `--tailnet-console`).
+    pub console_hostname: Option<String>,
 }
 
 struct Context {
-    console_hostname: String,
+    console_hostname: Option<String>,
     legacy_console_hostname: Option<String>,
     tailnet: Option<(String, Arc<dyn crate::tailnet::NodeLookup>)>,
+    require_tailnet_peer: bool,
     admin_router: Router,
     challenge_router: Router,
     table: RouteTable,
@@ -496,7 +499,7 @@ pub struct Bound {
     http_listener: TcpListener,
     acceptor: TlsAcceptor,
     ctx: Arc<Context>,
-    http_setup_router: Router,
+    http_setup_router: Option<Router>,
     limits: ConnectionLimits,
 }
 
@@ -516,10 +519,9 @@ pub async fn bind(
         .await
         .context("bind HTTP listener")?;
 
-    let http_setup_router = crate::console::http_setup_router(
-        config.console_hostname.clone(),
-        config.cert_path.with_file_name("ca.pem"),
-    );
+    let http_setup_router = config.console_hostname.as_ref().map(|host| {
+        crate::console::http_setup_router(host.clone(), config.cert_path.with_file_name("ca.pem"))
+    });
 
     Ok(Bound {
         https_addr: https_listener.local_addr()?,
@@ -530,11 +532,13 @@ pub async fn bind(
         http_setup_router,
         limits: ConnectionLimits::default(),
         ctx: Arc::new(Context {
-            legacy_console_hostname: crate::routes::legacy_console_hostname(
-                &config.console_hostname,
-            ),
+            legacy_console_hostname: config
+                .console_hostname
+                .as_deref()
+                .and_then(crate::routes::legacy_console_hostname),
             console_hostname: config.console_hostname,
             tailnet: None,
+            require_tailnet_peer: false,
             admin_router,
             challenge_router: Router::new(),
             table,
@@ -577,6 +581,16 @@ impl Bound {
         Arc::get_mut(&mut self.ctx)
             .expect("listeners have not started")
             .tailnet = Some((name.to_ascii_lowercase(), nodes));
+        self
+    }
+
+    /// Refuses requests to the tailnet hostname when the peer IP does not
+    /// belong to a node on the tailnet, so a public listener cannot expose the
+    /// tailnet console to off-tailnet callers spoofing the `Host` header.
+    pub fn with_tailnet_peer_check(mut self, required: bool) -> Self {
+        Arc::get_mut(&mut self.ctx)
+            .expect("listeners have not started")
+            .require_tailnet_peer = required;
         self
     }
 
@@ -689,7 +703,7 @@ async fn serve_https(
 
 async fn serve_http(
     listener: TcpListener,
-    setup_router: Router,
+    setup_router: Option<Router>,
     challenge_router: Router,
     limits: ConnectionLimits,
 ) {
@@ -727,8 +741,11 @@ async fn serve_http(
                             .is_some_and(|icon| crate::console::SETUP_ICONS.contains(&icon));
                     let response = if is_challenge_path(&path) {
                         serve_router(&challenge_router, req).await
-                    } else if is_setup && requested_by_ip(&req) {
-                        serve_router(&setup_router, req).await
+                    } else if is_setup
+                        && requested_by_ip(&req)
+                        && let Some(setup_router) = setup_router.as_ref()
+                    {
+                        serve_router(setup_router, req).await
                     } else {
                         redirect_to_https(&req)
                     };
@@ -857,17 +874,31 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> R
     // The admin router applies `logging::http_request_middleware` itself so
     // console and tailnet traffic is logged once with the same correlation
     // headers as direct loopback API requests.
-    if host == ctx.console_hostname || Some(&host) == ctx.legacy_console_hostname.as_ref() {
+    if ctx.console_hostname.as_deref() == Some(host.as_str())
+        || ctx.legacy_console_hostname.as_deref() == Some(host.as_str())
+    {
         return serve_router(&ctx.admin_router, req).await;
     }
 
     if let Some((name, nodes)) = &ctx.tailnet
         && host == *name
     {
+        let canonical_peer = peer_ip.to_canonical();
+        if ctx.require_tailnet_peer && nodes.node_of(canonical_peer).await.is_none() {
+            return crate::logging::finish_response(
+                not_found(),
+                started,
+                &trace,
+                &request_id,
+                &method,
+                path,
+                |body| body.boxed_unsync(),
+            );
+        }
         let mut req = req;
         req.extensions_mut().insert(crate::tailnet::Arrival {
             name: name.clone(),
-            peer: peer_ip,
+            peer: canonical_peer,
             nodes: nodes.clone(),
         });
         return serve_router(&ctx.admin_router, req).await;
@@ -1585,7 +1616,7 @@ mod integration {
                 bind_ip: "127.0.0.1".parse().unwrap(),
                 https_port: 0,
                 http_port: 0,
-                console_hostname: "console.home.lan".into(),
+                console_hostname: Some("console.home.lan".into()),
             },
             admin_router,
             table,
@@ -3266,5 +3297,186 @@ mod integration {
             (rustls::ProtocolVersion::TLSv1_2, rustls::NamedGroup::X25519)
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    struct StaticTailnetNodes(Option<IpAddr>);
+
+    #[async_trait::async_trait]
+    impl crate::tailnet::NodeLookup for StaticTailnetNodes {
+        async fn node_of(&self, peer: IpAddr) -> Option<String> {
+            (self.0 == Some(peer)).then(|| "nTest".to_owned())
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_console_hostname_keeps_applications_and_acme_challenges_working() {
+        let dir = std::env::temp_dir().join(format!(
+            "self-host-proxy-no-console-{}-{}",
+            std::process::id(),
+            PORT_HINT.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = generate_test_cert(&dir);
+
+        let backend = spawn_backend().await;
+        let table = RouteTable::new();
+        table.publish("app-1", &["blog.home.lan".into()], Some(backend));
+        let admin = Router::new().route("/console", axum::routing::get(|| async { "console" }));
+        let challenges = Router::new().route(
+            "/.well-known/acme-challenge/{token}",
+            axum::routing::get(|| async { "challenge-ok" }),
+        );
+
+        let bound = bind(
+            ProxyConfig {
+                cert_path: dir.join("cert.pem"),
+                key_path: dir.join("key.pem"),
+                bind_ip: "127.0.0.1".parse().unwrap(),
+                https_port: 0,
+                http_port: 0,
+                console_hostname: None,
+            },
+            admin,
+            table,
+            crate::metrics::Metrics::new(),
+        )
+        .await
+        .unwrap()
+        .with_challenge_router(challenges);
+        let (https_addr, http_addr) = (bound.https_addr, bound.http_addr);
+        tokio::spawn(bound.run());
+
+        // Public console hostnames return 404.
+        for host in ["console.home.lan", "admin.home.lan"] {
+            let (status, _, _) = request(
+                https_addr,
+                client_config(cert.clone()),
+                host,
+                "/console",
+                &[],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{host}");
+        }
+
+        // Published Applications keep working on HTTPS.
+        let (status, _, body) = request(
+            https_addr,
+            client_config(cert),
+            "blog.home.lan",
+            "/echo",
+            &[],
+            b"hello".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"hello");
+
+        // HTTP /setup is disabled, while ACME HTTP-01 challenges still answer.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let base = format!("http://{http_addr}");
+        for path in ["/setup", "/setup/info"] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{path}");
+        }
+        let challenge = client
+            .get(format!("{base}/.well-known/acme-challenge/tok123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), StatusCode::OK);
+        assert_eq!(challenge.text().await.unwrap(), "challenge-ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tailnet_peer_check_allows_tailnet_nodes_and_hides_console_from_other_peers() {
+        let backend = spawn_backend().await;
+        let admin = || Router::new().route("/console", axum::routing::get(|| async { "console" }));
+
+        for (allowed_peer, expected_tailnet_status) in [
+            (Some("127.0.0.1".parse().unwrap()), StatusCode::OK),
+            (None, StatusCode::NOT_FOUND),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "self-host-proxy-tailnet-console-{}-{}",
+                std::process::id(),
+                PORT_HINT.fetch_add(1, Ordering::SeqCst)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let cert = generate_test_cert(&dir);
+
+            let table = RouteTable::new();
+            table.publish("app-1", &["blog.home.lan".into()], Some(backend));
+
+            let bound = bind(
+                ProxyConfig {
+                    cert_path: dir.join("cert.pem"),
+                    key_path: dir.join("key.pem"),
+                    bind_ip: "127.0.0.1".parse().unwrap(),
+                    https_port: 0,
+                    http_port: 0,
+                    console_hostname: None,
+                },
+                admin(),
+                table,
+                crate::metrics::Metrics::new(),
+            )
+            .await
+            .unwrap()
+            .with_tailnet(
+                "cloud-server.tail1.ts.net".into(),
+                Arc::new(StaticTailnetNodes(allowed_peer)),
+            )
+            .with_tailnet_peer_check(true);
+            let https_addr = bound.https_addr;
+            tokio::spawn(bound.run());
+
+            let (status, _, body) = request(
+                https_addr,
+                client_config(cert.clone()),
+                "cloud-server.tail1.ts.net",
+                "/console",
+                &[],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, expected_tailnet_status);
+            if expected_tailnet_status == StatusCode::OK {
+                assert_eq!(body, b"console");
+            }
+
+            let (status, _, _) = request(
+                https_addr,
+                client_config(cert.clone()),
+                "console.home.lan",
+                "/console",
+                &[],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+
+            // Published Applications remain reachable regardless of tailnet membership.
+            let (status, _, body) = request(
+                https_addr,
+                client_config(cert),
+                "blog.home.lan",
+                "/echo",
+                &[],
+                b"hello".to_vec(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, b"hello");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
