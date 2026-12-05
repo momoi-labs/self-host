@@ -670,14 +670,32 @@ pub async fn build(
     private_directory(root)?;
     let workspace = Workspace(root.join(format!("work-{:032x}", rand::random::<u128>())));
     private_directory(&workspace.0)?;
-    let (checkout, revision, _) =
-        checkout(&workspace.0, source, pinned_revision, root, None).await?;
+    let (checkout, revision, _) = crate::audit::staged(
+        "checkout",
+        "Check out Git source",
+        "Git source checked out.",
+        checkout(&workspace.0, source, pinned_revision, root, None),
+    )
+    .await?;
+    let mut secrets = crate::redaction::Secrets::default();
+    for path in [workspace.0.clone(), root.to_path_buf(), private_root()] {
+        if let Ok(canonical) = path.canonicalize() {
+            secrets.add_path(&canonical);
+        }
+        secrets.add_path(&path);
+    }
+    if let Ok(password) = std::fs::read_to_string(workspace.0.join("password")) {
+        let username = std::fs::read_to_string(workspace.0.join("username")).unwrap_or_default();
+        secrets.add_credential(&username, &password);
+    }
+    secrets.add_url_userinfo(&source.repository);
     let mut secret_files = BTreeMap::new();
     for (name, id) in &source.build_secrets {
         let credential = load_credential(root, id)?;
         if !matches!(credential.metadata.kind, CredentialKind::BuildSecret) {
             return Err(invalid("build secret credential has the wrong kind"));
         }
+        secrets.add_secret(&credential.value);
         let path = workspace.0.join(format!("secret-{name}"));
         private_file(&path, credential.value.as_bytes())?;
         secret_files.insert(name.clone(), path);
@@ -689,6 +707,10 @@ pub async fn build(
         if !matches!(credential.metadata.kind, CredentialKind::Registry) {
             return Err(invalid("registry credential has the wrong kind"));
         }
+        secrets.add_credential(
+            credential.username.as_deref().unwrap_or_default(),
+            &credential.value,
+        );
         let auth = base64(
             format!(
                 "{}:{}",
@@ -726,42 +748,30 @@ pub async fn build(
                 &revision,
                 &secret_files,
                 registry_config.as_deref(),
+                &secrets,
                 docker,
                 &mut images,
             )
             .await?,
         )
     } else {
-        let context = contained_path(&checkout, &source.context)?;
-        let dockerfile = contained_path(&checkout, &source.dockerfile)?;
-        if !context.is_dir()
-            || !dockerfile.is_file()
-            || std::fs::metadata(&dockerfile)?.len() > 1048576
-        {
-            return Err(invalid(
-                "build context must be a directory and Dockerfile a file below 1 MiB",
-            ));
-        }
-        let text = std::fs::read_to_string(&dockerfile)?;
-        let base_images =
-            dockerfile_policy(&text, source.strict_build, source.build_target.as_deref())?;
-        let request = SourceBuild {
-            context,
-            dockerfile,
-            tag: format!(
-                "{}:{}-{:016x}",
-                image_repository(app_id),
-                &revision[..12],
-                rand::random::<u64>()
+        let image = crate::audit::staged(
+            "build",
+            "Build image",
+            "Image built.",
+            build_dockerfile(
+                &checkout,
+                source,
+                app_id,
+                &revision,
+                secret_files,
+                registry_config,
+                &secrets,
+                docker,
             ),
-            build_args: source.build_args.clone(),
-            secret_files,
-            registry_config,
-            base_images,
-            strict: source.strict_build,
-            target: source.build_target.clone(),
-        };
-        images.insert("app".into(), docker.build_source(&request).await?);
+        )
+        .await?;
+        images.insert("app".into(), image);
         None
     };
     let image = images.values().next().cloned().unwrap_or_default();
@@ -775,6 +785,48 @@ pub async fn build(
         image,
         compose,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_dockerfile(
+    checkout: &Path,
+    source: &GitSource,
+    app_id: &str,
+    revision: &str,
+    secret_files: BTreeMap<String, PathBuf>,
+    registry_config: Option<PathBuf>,
+    secrets: &crate::redaction::Secrets,
+    docker: &(impl DockerRuntime + ?Sized),
+) -> Result<String, SourceError> {
+    let context = contained_path(checkout, &source.context)?;
+    let dockerfile = contained_path(checkout, &source.dockerfile)?;
+    if !context.is_dir() || !dockerfile.is_file() || std::fs::metadata(&dockerfile)?.len() > 1048576
+    {
+        return Err(invalid(
+            "build context must be a directory and Dockerfile a file below 1 MiB",
+        ));
+    }
+    let text = std::fs::read_to_string(&dockerfile)?;
+    let base_images =
+        dockerfile_policy(&text, source.strict_build, source.build_target.as_deref())?;
+    let request = SourceBuild {
+        context,
+        dockerfile,
+        tag: format!(
+            "{}:{}-{:016x}",
+            image_repository(app_id),
+            &revision[..12],
+            rand::random::<u64>()
+        ),
+        build_args: source.build_args.clone(),
+        secret_files,
+        registry_config,
+        base_images,
+        strict: source.strict_build,
+        target: source.build_target.clone(),
+        secrets: secrets.with_build_args(&source.build_args),
+    };
+    Ok(docker.build_source(&request).await?)
 }
 
 fn base64(value: &[u8]) -> String {

@@ -239,7 +239,7 @@ pub(crate) fn apply(
         }));
     }
     drop(sender);
-    let redactor = super::redaction::Redactor::new(&service.environment);
+    let redactor = crate::redaction::Redactor::new(&service.environment);
     let logger = std::thread::spawn(move || {
         redactor.forward(
             chunks,

@@ -377,11 +377,19 @@ async fn run<S: StateStore>(state: &AppState<S>, task: Task) {
         "Operation is running."
     };
     audit::record(state, event(&task, "running", description)).await;
+    let stages: std::sync::Arc<dyn audit::Stages> = std::sync::Arc::new(audit::JournalStages {
+        store: state.store.clone(),
+        journal: state.audit.clone(),
+        event: task.id.clone(),
+    });
     let scoped = audit::EVENT_ID.scope(
         Some(task.id.clone()),
         audit::ACTOR.scope(
             task.api_name.clone(),
-            execute(state.clone(), task.work.clone(), task.subject.id.clone()),
+            audit::STAGES.scope(
+                stages,
+                execute(state.clone(), task.work.clone(), task.subject.id.clone()),
+            ),
         ),
     );
     let result = match tokio::spawn(scoped).await {

@@ -52,6 +52,7 @@ pub mod postgres;
 pub mod processes;
 pub mod proxy;
 pub mod prune;
+pub mod redaction;
 pub mod routes;
 pub mod schedules;
 pub mod schema;

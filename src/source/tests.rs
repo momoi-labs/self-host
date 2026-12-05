@@ -422,6 +422,7 @@ async fn compose_rejects_build_and_env_file_escapes_root_and_host_mounts() {
                 "0123456789012345678901234567890123456789",
                 &BTreeMap::new(),
                 None,
+                &crate::redaction::Secrets::default(),
                 &docker,
                 &mut images
             )

@@ -20,6 +20,7 @@ pub struct SourceBuild {
     /// Route every `RUN` through the build guard (ADR-0034).
     pub strict: bool,
     pub target: Option<String>,
+    pub secrets: crate::redaction::Secrets,
 }
 
 #[derive(Debug)]
@@ -351,8 +352,18 @@ impl DockerRuntime for CliDocker {
         image: &str,
         registry_config: Option<&Path>,
     ) -> Result<String, DockerError> {
-        source_docker(registry_config, &["pull", "--quiet", image], false).await?;
-        let info = source_image_info(registry_config, image).await?;
+        let mut secrets = crate::redaction::Secrets::default();
+        if let Some(directory) = registry_config.and_then(Path::parent) {
+            secrets.add_path(directory);
+        }
+        source_docker(
+            registry_config,
+            &["pull", "--quiet", image],
+            false,
+            &secrets,
+        )
+        .await?;
+        let info = source_image_info(registry_config, image, &secrets).await?;
         source_image_id(&info)
     }
 
@@ -369,9 +380,11 @@ impl DockerRuntime for CliDocker {
                 build.registry_config.as_deref(),
                 &["pull", "--quiet", image],
                 false,
+                &build.secrets,
             )
             .await?;
-            let info = source_image_info(build.registry_config.as_deref(), image).await?;
+            let info =
+                source_image_info(build.registry_config.as_deref(), image, &build.secrets).await?;
             if info.get("onbuild").is_some_and(|value| {
                 !value.is_null() && value.as_array().is_none_or(|values| !values.is_empty())
             }) {
@@ -455,6 +468,7 @@ impl DockerRuntime for CliDocker {
                 build.registry_config.as_deref(),
                 &["info", "--format", "{{.OSType}}/{{.Architecture}}"],
                 true,
+                &build.secrets,
             )
             .await?;
             let architecture = String::from_utf8_lossy(&architecture);
@@ -605,9 +619,15 @@ impl DockerRuntime for CliDocker {
         }
         args.push(build.context.to_string_lossy().into_owned());
         let refs: Vec<_> = args.iter().map(String::as_str).collect();
-        let result = source_docker(build.registry_config.as_deref(), &refs, false).await;
-        result?;
-        let info = source_image_info(build.registry_config.as_deref(), &build.tag).await?;
+        source_docker(
+            build.registry_config.as_deref(),
+            &refs,
+            false,
+            &build.secrets,
+        )
+        .await?;
+        let info =
+            source_image_info(build.registry_config.as_deref(), &build.tag, &build.secrets).await?;
         if !info
             .get("user")
             .and_then(serde_json::Value::as_str)
@@ -1482,10 +1502,10 @@ pub fn built_on_host(image: &str) -> bool {
 }
 
 /// Runs one `docker` command and reports a refusal in Docker's words.
-fn source_refusal(reason: &str) -> DockerError {
+fn source_refusal(reason: impl Into<String>) -> DockerError {
     DockerError::Command(
         "Git build runtime refused the candidate".into(),
-        Box::new(std::io::Error::other(reason.to_string())),
+        Box::new(std::io::Error::other(reason.into())),
     )
 }
 
@@ -1514,21 +1534,9 @@ async fn source_docker(
     registry_config: Option<&Path>,
     args: &[&str],
     capture: bool,
+    secrets: &crate::redaction::Secrets,
 ) -> Result<Vec<u8>, DockerError> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
     let mut command = tokio::process::Command::new("docker");
-    command
-        .args(args)
-        .env("DOCKER_BUILDKIT", "1")
-        .env_remove("BUILDKIT_SYNTAX")
-        .stderr(Stdio::null())
-        .stdout(if capture {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true);
     if let Some(path) = registry_config {
         command.env("DOCKER_CONFIG", path);
         // The isolated config has no current context, so the CLI would dial
@@ -1537,42 +1545,212 @@ async fn source_docker(
             command.env("DOCKER_HOST", host);
         }
     }
+    source_command(
+        command,
+        args,
+        capture,
+        secrets,
+        std::time::Duration::from_secs(600),
+    )
+    .await
+}
+
+const SOURCE_METADATA_BYTES: usize = 65536;
+const SOURCE_LOG_LINES: usize = 400;
+const SOURCE_LOG_FLUSH: std::time::Duration = std::time::Duration::from_millis(1500);
+
+async fn source_command(
+    mut command: tokio::process::Command,
+    args: &[&str],
+    capture: bool,
+    secrets: &crate::redaction::Secrets,
+    limit: std::time::Duration,
+) -> Result<Vec<u8>, DockerError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    command
+        .args(args)
+        .env("DOCKER_BUILDKIT", "1")
+        .env_remove("BUILDKIT_SYNTAX")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let mut child = command
         .spawn()
         .map_err(|_| source_refusal("Docker could not start"))?;
-    tokio::time::timeout(std::time::Duration::from_secs(600), async {
-        let mut output = Vec::new();
-        if let Some(reader) = child.stdout.take() {
-            reader
-                .take(65537)
-                .read_to_end(&mut output)
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if capture {
+        let mut errors = Vec::new();
+        let result = tokio::time::timeout(limit, async {
+            let mut output = Vec::new();
+            let (read, _) = tokio::join!(
+                async {
+                    match stdout {
+                        Some(reader) => {
+                            reader
+                                .take(SOURCE_METADATA_BYTES as u64 + 1)
+                                .read_to_end(&mut output)
+                                .await
+                        }
+                        None => Ok(0),
+                    }
+                },
+                drain_tail(stderr, &mut errors),
+            );
+            read.map_err(|_| source_refusal("Docker metadata could not be read"))?;
+            if output.len() > SOURCE_METADATA_BYTES {
+                return Err(source_refusal("Docker metadata exceeded the size limit"));
+            }
+            let status = child
+                .wait()
                 .await
-                .map_err(|_| source_refusal("Docker metadata could not be read"))?;
+                .map_err(|_| source_refusal("Docker did not finish"))?;
+            Ok((status, output))
+        })
+        .await;
+        let mut log = SourceLog::new(secrets);
+        log.push(1, &errors, true);
+        return match result {
+            Err(_) => Err(log.refusal("Docker source build exceeded its ten-minute limit")),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok((status, _))) if !status.success() => Err(log.refusal("Docker command failed")),
+            Ok(Ok((_, output))) => Ok(output),
+        };
+    }
+    let (sender, mut chunks) = tokio::sync::mpsc::channel(64);
+    if let Some(reader) = stdout {
+        tokio::spawn(forward_chunks(reader, 0, sender.clone()));
+    }
+    if let Some(reader) = stderr {
+        tokio::spawn(forward_chunks(reader, 1, sender));
+    } else {
+        drop(sender);
+    }
+    let mut log = SourceLog::new(secrets);
+    let result = tokio::time::timeout(limit, async {
+        let mut flush = tokio::time::interval(SOURCE_LOG_FLUSH);
+        loop {
+            tokio::select! {
+                chunk = chunks.recv() => match chunk {
+                    Some((stream, bytes)) => log.push(stream, &bytes, false),
+                    None => break,
+                },
+                _ = flush.tick() => log.flush().await,
+            }
         }
-        if output.len() > 65536 {
-            return Err(source_refusal("Docker metadata exceeded the size limit"));
-        }
-        if !child
-            .wait()
-            .await
-            .map_err(|_| source_refusal("Docker did not finish"))?
-            .success()
-        {
-            return Err(source_refusal(
-                "Docker command failed; repository output is withheld to protect credentials",
-            ));
-        }
-        Ok(output)
+        child.wait().await
     })
-    .await
-    .map_err(|_| source_refusal("Docker source build exceeded its ten-minute limit"))?
+    .await;
+    log.push(0, &[], true);
+    log.push(1, &[], true);
+    log.flush().await;
+    match result {
+        Err(_) => Err(log.refusal("Docker source build exceeded its ten-minute limit")),
+        Ok(Err(_)) => Err(source_refusal("Docker did not finish")),
+        Ok(Ok(status)) if !status.success() => Err(log.refusal("Docker command failed")),
+        Ok(Ok(_)) => Ok(Vec::new()),
+    }
+}
+
+async fn drain_tail(reader: Option<impl tokio::io::AsyncRead + Unpin>, kept: &mut Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let Some(mut reader) = reader else { return };
+    let mut buffer = [0; 8192];
+    while let Ok(read @ 1..) = reader.read(&mut buffer).await {
+        kept.extend_from_slice(&buffer[..read]);
+        if kept.len() > 2 * SOURCE_METADATA_BYTES {
+            kept.drain(..kept.len() - SOURCE_METADATA_BYTES);
+        }
+    }
+}
+
+async fn forward_chunks(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    stream: usize,
+    chunks: tokio::sync::mpsc::Sender<(usize, Vec<u8>)>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0; 8192];
+    while let Ok(read @ 1..) = reader.read(&mut buffer).await {
+        if chunks
+            .send((stream, buffer[..read].to_vec()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+struct SourceLog {
+    streams: [crate::redaction::LogLines; 2],
+    tail: std::collections::VecDeque<String>,
+    pending: std::collections::VecDeque<String>,
+    omitted: usize,
+}
+
+impl SourceLog {
+    fn new(secrets: &crate::redaction::Secrets) -> Self {
+        Self {
+            streams: [secrets.lines(), secrets.lines()],
+            tail: Default::default(),
+            pending: Default::default(),
+            omitted: 0,
+        }
+    }
+
+    fn push(&mut self, stream: usize, bytes: &[u8], end: bool) {
+        for line in self.streams[stream].push(bytes, end) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            self.tail.push_back(line.clone());
+            if self.tail.len() > SOURCE_LOG_LINES {
+                self.tail.pop_front();
+            }
+            self.pending.push_back(line);
+            if self.pending.len() > SOURCE_LOG_LINES {
+                self.pending.pop_front();
+                self.omitted += 1;
+            }
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        if self.omitted > 0 {
+            text = format!("… {} earlier lines omitted\n", self.omitted);
+        }
+        text.push_str(&Vec::from(std::mem::take(&mut self.pending)).join("\n"));
+        self.omitted = 0;
+        crate::audit::stage_output(&text).await;
+    }
+
+    fn refusal(&self, step: &str) -> DockerError {
+        let cause = self
+            .tail
+            .iter()
+            .rev()
+            .find(|line| line.contains("ERROR") || line.trim_start().starts_with("error"))
+            .or_else(|| self.tail.back());
+        match cause {
+            Some(cause) => source_refusal(format!("{step}: {}", cause.trim())),
+            None => source_refusal(step),
+        }
+    }
 }
 
 async fn source_image_info(
     registry_config: Option<&Path>,
     image: &str,
+    secrets: &crate::redaction::Secrets,
 ) -> Result<serde_json::Value, DockerError> {
-    let output = source_docker(registry_config, &["image", "inspect", "--format", "{\"onbuild\":{{json (index .Config \"OnBuild\")}},\"digests\":{{json .RepoDigests}},\"id\":{{json .Id}},\"user\":{{json (index .Config \"User\")}},\"shell\":{{json (index .Config \"Shell\")}}}", image], true).await?;
+    let output = source_docker(registry_config, &["image", "inspect", "--format", "{\"onbuild\":{{json (index .Config \"OnBuild\")}},\"digests\":{{json .RepoDigests}},\"id\":{{json .Id}},\"user\":{{json (index .Config \"User\")}},\"shell\":{{json (index .Config \"Shell\")}}}", image], true, secrets).await?;
     serde_json::from_slice(&output).map_err(|_| source_refusal("Docker image metadata is invalid"))
 }
 
@@ -2632,6 +2810,122 @@ fn decimal_size(text: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl crate::audit::Stages for Recorded {
+        async fn stage(
+            &self,
+            _id: &str,
+            _label: &str,
+            _outcome: Option<Result<&str, &crate::error::ErrorReport>>,
+        ) {
+        }
+        async fn log(&self, _id: &str, log: &str) {
+            self.0.lock().unwrap().push(log.into());
+        }
+    }
+
+    async fn fake_docker(
+        script: &str,
+        secrets: &crate::redaction::Secrets,
+        limit: std::time::Duration,
+    ) -> (Result<Vec<u8>, super::DockerError>, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sf-fake-docker-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("docker");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let recorded = std::sync::Arc::new(Recorded::default());
+        let stages: std::sync::Arc<dyn crate::audit::Stages> = recorded.clone();
+        let result = crate::audit::STAGES
+            .scope(
+                stages,
+                crate::audit::staged("build", "Build image", "Image built.", async {
+                    super::source_command(
+                        tokio::process::Command::new(&path),
+                        &["build"],
+                        false,
+                        secrets,
+                        limit,
+                    )
+                    .await
+                }),
+            )
+            .await;
+        std::fs::remove_dir_all(dir).unwrap();
+        let log = recorded.0.lock().unwrap().join("\n");
+        (result, log)
+    }
+
+    fn cause(error: &super::DockerError) -> String {
+        crate::error::ErrorReport::new(error).caused_by.join("\n")
+    }
+
+    #[tokio::test]
+    async fn build_output_reaches_the_stage_without_secrets_split_across_reads() {
+        let mut secrets = crate::redaction::Secrets::default();
+        secrets.add_secret("hunter2-build-secret");
+        secrets.add_credential("git", "ghp_repo_token");
+        let (result, log) = fake_docker(
+            "printf '#1 hunter2-'; sleep 0.2; printf 'build-secret ok\\n'\n\
+             { printf '\\033[31m#2 ghp_repo\\033[0m'; sleep 0.2; printf '_token\\r\\n'; } >&2\n\
+             printf '#3 https://u:p4ss@example.com/x\\n' >&2",
+            &secrets,
+            std::time::Duration::from_secs(30),
+        )
+        .await;
+        result.unwrap();
+        assert!(log.contains("#1 [redacted] ok"), "{log}");
+        assert!(log.contains("#2 [redacted]"), "{log}");
+        assert!(log.contains("#3 https://[redacted]@example.com/x"), "{log}");
+        for secret in ["hunter2", "ghp_repo", "p4ss", "\x1b"] {
+            assert!(!log.contains(secret), "{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_build_keeps_its_tail_and_a_failure_names_the_real_error() {
+        let mut secrets = crate::redaction::Secrets::default();
+        secrets.add_secret("hunter2-build-secret");
+        let (result, log) = fake_docker(
+            "i=0; while [ $i -lt 30000 ]; do echo \"#5 line $i of a long build output\"; i=$((i+1)); done >&2\n\
+             echo '#6 [3/4] COPY .git .git' >&2\n\
+             echo 'ERROR: failed to solve: \"/.git\": not found hunter2-build-secret' >&2\n\
+             echo '  1 | FROM alpine' >&2\n\
+             exit 1",
+            &secrets,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let cause = cause(&result.unwrap_err());
+        assert_eq!(
+            cause,
+            "Docker command failed: ERROR: failed to solve: \"/.git\": not found [redacted]"
+        );
+        assert!(log.contains("#5 line 29999 of a long build output"));
+        assert!(log.contains("earlier lines omitted"));
+        assert!(!log.contains("hunter2"));
+        assert!(log.lines().count() < 30000);
+    }
+
+    #[tokio::test]
+    async fn a_build_past_its_limit_stops_and_keeps_what_it_printed() {
+        let (result, log) = fake_docker(
+            "echo '#1 started' >&2; sleep 30",
+            &crate::redaction::Secrets::default(),
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        assert_eq!(
+            cause(&result.unwrap_err()),
+            "Docker source build exceeded its ten-minute limit: #1 started"
+        );
+        assert!(log.contains("#1 started"));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_blocking_docker_call_leaves_the_runtime_running() {

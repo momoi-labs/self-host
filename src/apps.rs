@@ -3230,8 +3230,13 @@ async fn finish_git_deploy_inner(
         DeployWork::Recreate { pull: false }
     };
     store.insert_application(&record).await?;
-    let (record, mut runtime_changes) =
-        finish_deploy_reporting(store, docker, routes, PendingDeploy { record, work }).await?;
+    let (record, mut runtime_changes) = crate::audit::staged(
+        "deploy",
+        "Start Application",
+        "Application started.",
+        finish_deploy_reporting(store, docker, routes, PendingDeploy { record, work }),
+    )
+    .await?;
     changes.append(&mut runtime_changes);
     Ok((record, changes))
 }
