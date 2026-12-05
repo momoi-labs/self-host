@@ -65,6 +65,27 @@ pub struct GitBuild {
     pub native_release: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GitMetadata {
+    pub(crate) commit: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) tag: Option<String>,
+}
+
+impl GitMetadata {
+    pub(super) fn build_args(&self) -> BTreeMap<String, String> {
+        let mut args = BTreeMap::new();
+        args.insert("SELF_HOST_GIT_COMMIT".into(), self.commit.clone());
+        if let Some(branch) = &self.branch {
+            args.insert("SELF_HOST_GIT_BRANCH".into(), branch.clone());
+        }
+        if let Some(tag) = &self.tag {
+            args.insert("SELF_HOST_GIT_TAG".into(), tag.clone());
+        }
+        args
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BuiltGitRelease {
     pub build: GitBuild,
@@ -464,6 +485,236 @@ fn git_command(workspace: &Path) -> tokio::process::Command {
 
 /// How many commits an update review lists before it says there are more.
 const HISTORY_LIMIT: usize = 50;
+const TAG_SCAN_LIMIT: usize = 2 * 1024 * 1024;
+
+fn valid_ref_metadata(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
+async fn run_git(
+    workspace: &Path,
+    auth: &[(&str, PathBuf)],
+    args: &[&str],
+) -> Result<Vec<u8>, SourceError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let mut command = git_command(workspace);
+    for (name, path) in auth {
+        command.env(name, path);
+    }
+    let mut child = command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| SourceError::Checkout)?;
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let mut output = Vec::new();
+        child
+            .stdout
+            .take()
+            .ok_or(SourceError::Checkout)?
+            .take(65537)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| SourceError::Checkout)?;
+        if output.len() > 65536
+            || !child
+                .wait()
+                .await
+                .map_err(|_| SourceError::Checkout)?
+                .success()
+        {
+            return Err(SourceError::Checkout);
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| SourceError::Checkout)?
+}
+
+fn parse_ls_remote_refs(output: &[u8]) -> BTreeMap<String, String> {
+    let mut refs = BTreeMap::new();
+    for line in String::from_utf8_lossy(output).lines() {
+        if let Some((sha, name)) = line.split_once('\t') {
+            refs.insert(name.to_owned(), sha.to_owned());
+        }
+    }
+    refs
+}
+
+async fn find_tag_for_commit(
+    workspace: &Path,
+    auth: &[(&str, PathBuf)],
+    repo_path: &str,
+    pinned: &str,
+) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut command = git_command(workspace);
+    for (name, path) in auth {
+        command.env(name, path);
+    }
+    let mut child = command
+        .args(["-C", repo_path, "ls-remote", "--tags", "origin"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let scan = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut reader = BufReader::new(stdout.take((TAG_SCAN_LIMIT + 1) as u64));
+        let mut line = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut peeled_match = None;
+        let mut lightweight_match = None;
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line).await.ok()?;
+            if read == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(read);
+            if total_bytes > TAG_SCAN_LIMIT {
+                let _ = child.kill().await;
+                return None;
+            }
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            let Some((sha, refname)) = text.split_once('\t') else {
+                continue;
+            };
+            if sha != pinned {
+                continue;
+            }
+            let Some(rest) = refname.strip_prefix("refs/tags/") else {
+                continue;
+            };
+            if let Some(name) = rest.strip_suffix("^{}") {
+                if peeled_match.is_none() && valid_ref_metadata(name) {
+                    peeled_match = Some(name.to_owned());
+                }
+            } else if lightweight_match.is_none() && valid_ref_metadata(rest) {
+                lightweight_match = Some(rest.to_owned());
+            }
+        }
+        let status = child.wait().await.ok()?;
+        if !status.success() {
+            return None;
+        }
+        peeled_match.or(lightweight_match)
+    })
+    .await;
+    scan.ok().flatten()
+}
+
+async fn resolve_git_metadata(
+    workspace: &Path,
+    auth: &[(&str, PathBuf)],
+    repo_path: &str,
+    git_ref: &str,
+    pinned: String,
+) -> GitMetadata {
+    let (mut branch, mut tag) = if git_ref == "HEAD" {
+        let branch = run_git(
+            workspace,
+            auth,
+            &["-C", repo_path, "ls-remote", "--symref", "origin", "HEAD"],
+        )
+        .await
+        .ok()
+        .and_then(|output| {
+            String::from_utf8_lossy(&output).lines().find_map(|line| {
+                let (target, sym) = line.split_once('\t')?;
+                (sym == "HEAD")
+                    .then(|| target.strip_prefix("ref: refs/heads/"))
+                    .flatten()
+                    .map(str::to_owned)
+            })
+        });
+        (branch, None)
+    } else if let Some(name) = git_ref.strip_prefix("refs/heads/") {
+        (Some(name.to_owned()), None)
+    } else if let Some(name) = git_ref.strip_prefix("refs/tags/") {
+        let tag_ref = format!("refs/tags/{name}");
+        let peeled_ref = format!("refs/tags/{name}^{{}}");
+        let tag = run_git(
+            workspace,
+            auth,
+            &[
+                "-C",
+                repo_path,
+                "ls-remote",
+                "origin",
+                &tag_ref,
+                &peeled_ref,
+            ],
+        )
+        .await
+        .ok()
+        .and_then(|output| {
+            let refs = parse_ls_remote_refs(&output);
+            let target = refs.get(&peeled_ref).or_else(|| refs.get(&tag_ref))?;
+            (target == &pinned).then(|| name.to_owned())
+        });
+        (None, tag)
+    } else if valid_revision(git_ref) || git_ref.starts_with("refs/") {
+        (None, None)
+    } else {
+        let head_ref = format!("refs/heads/{git_ref}");
+        let tag_ref = format!("refs/tags/{git_ref}");
+        let peeled_ref = format!("refs/tags/{git_ref}^{{}}");
+        match run_git(
+            workspace,
+            auth,
+            &[
+                "-C",
+                repo_path,
+                "ls-remote",
+                "origin",
+                &head_ref,
+                &tag_ref,
+                &peeled_ref,
+            ],
+        )
+        .await
+        {
+            Ok(output) => {
+                let refs = parse_ls_remote_refs(&output);
+                let branch_sha = refs.get(&head_ref);
+                let tag_sha = refs.get(&peeled_ref).or_else(|| refs.get(&tag_ref));
+                match (branch_sha, tag_sha) {
+                    (Some(_), None) => (Some(git_ref.to_owned()), None),
+                    (None, Some(t_sha)) => {
+                        let tag = (t_sha == &pinned).then(|| git_ref.to_owned());
+                        (None, tag)
+                    }
+                    (Some(b_sha), Some(t_sha)) => {
+                        let branch = (b_sha == &pinned).then(|| git_ref.to_owned());
+                        let tag = (t_sha == &pinned).then(|| git_ref.to_owned());
+                        (branch, tag)
+                    }
+                    (None, None) => (None, None),
+                }
+            }
+            Err(_) => (None, None),
+        }
+    };
+
+    branch = branch.filter(|value| valid_ref_metadata(value));
+    tag = tag.filter(|value| valid_ref_metadata(value));
+
+    if tag.is_none() {
+        tag = find_tag_for_commit(workspace, auth, repo_path, &pinned).await;
+    }
+
+    GitMetadata {
+        commit: pinned,
+        branch,
+        tag,
+    }
+}
 
 async fn checkout(
     workspace: &Path,
@@ -471,7 +722,7 @@ async fn checkout(
     revision: Option<&str>,
     root: &Path,
     history_since: Option<&str>,
-) -> Result<(PathBuf, String, Option<inspection::History>), SourceError> {
+) -> Result<(PathBuf, GitMetadata, Option<inspection::History>), SourceError> {
     let directory = workspace.join("checkout");
     let mut authentication = Vec::new();
     if let Some(id) = &source.credential_id {
@@ -491,57 +742,16 @@ async fn checkout(
         authentication.push(("GIT_ASKPASS", helper));
         authentication.push(("SOURCE_AUTH_DIR", workspace.to_path_buf()));
     }
-    async fn run(
-        workspace: &Path,
-        auth: &[(&str, PathBuf)],
-        args: &[&str],
-    ) -> Result<Vec<u8>, SourceError> {
-        use std::process::Stdio;
-        use tokio::io::AsyncReadExt;
-        let mut command = git_command(workspace);
-        for (name, path) in auth {
-            command.env(name, path);
-        }
-        let mut child = command
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| SourceError::Checkout)?;
-        tokio::time::timeout(std::time::Duration::from_secs(180), async {
-            let mut output = Vec::new();
-            child
-                .stdout
-                .take()
-                .ok_or(SourceError::Checkout)?
-                .take(65537)
-                .read_to_end(&mut output)
-                .await
-                .map_err(|_| SourceError::Checkout)?;
-            if output.len() > 65536
-                || !child
-                    .wait()
-                    .await
-                    .map_err(|_| SourceError::Checkout)?
-                    .success()
-            {
-                return Err(SourceError::Checkout);
-            }
-            Ok(output)
-        })
-        .await
-        .map_err(|_| SourceError::Checkout)?
-    }
     let path = directory
         .to_str()
         .ok_or_else(|| invalid("checkout path is invalid"))?;
-    run(
+    run_git(
         workspace,
         &authentication,
         &["init", "--template=/dev/null", path],
     )
     .await?;
-    run(
+    run_git(
         workspace,
         &authentication,
         &["-C", path, "remote", "add", "origin", &source.repository],
@@ -561,7 +771,7 @@ async fn checkout(
             1
         }
     );
-    let fetch = run(
+    let fetch = run_git(
         workspace,
         &authentication,
         &["-C", path, "fetch", "--no-tags", &depth, "origin", selected],
@@ -571,7 +781,7 @@ async fn checkout(
         if !valid_revision(selected) {
             return Err(SourceError::Checkout);
         }
-        run(
+        run_git(
             workspace,
             &authentication,
             &["-C", path, "fetch", "--no-tags", "origin", &source.git_ref],
@@ -584,7 +794,7 @@ async fn checkout(
         "FETCH_HEAD^{commit}".into()
     };
     let pinned = String::from_utf8(
-        run(
+        run_git(
             workspace,
             &authentication,
             &["-C", path, "rev-parse", &selector],
@@ -599,7 +809,7 @@ async fn checkout(
     }
     let history = match history_since.filter(|since| valid_revision(since)) {
         Some(since) => {
-            let log = run(
+            let log = run_git(
                 workspace,
                 &authentication,
                 &[
@@ -620,15 +830,17 @@ async fn checkout(
         }
         None => None,
     };
-    run(
+    run_git(
         workspace,
         &authentication,
         &["-C", path, "checkout", "--detach", "--force", &pinned],
     )
     .await?;
+    let metadata =
+        resolve_git_metadata(workspace, &authentication, path, &source.git_ref, pinned).await;
     std::fs::remove_dir_all(directory.join(".git"))?;
     check_tree(&directory)?;
-    Ok((directory, pinned, history))
+    Ok((directory, metadata, history))
 }
 
 /// The same credential-bound, pinned checkout used by container builds. Only
@@ -646,12 +858,17 @@ pub async fn native_checkout(
     private_directory(root)?;
     let workspace = Workspace(root.join(format!("work-{:032x}", rand::random::<u128>())));
     private_directory(&workspace.0)?;
-    let (checkout, revision, _) =
+    let (checkout, metadata, _) =
         checkout(&workspace.0, source, pinned_revision, root, None).await?;
     let context = contained_path(&checkout, &source.context)?;
     let files =
         crate::native::git::source_files(&context).map_err(|error| invalid(error.to_string()))?;
-    Ok(crate::native::git::NativeSource { revision, files })
+    Ok(crate::native::git::NativeSource {
+        revision: metadata.commit,
+        branch: metadata.branch,
+        tag: metadata.tag,
+        files,
+    })
 }
 
 pub async fn build(
@@ -670,7 +887,7 @@ pub async fn build(
     private_directory(root)?;
     let workspace = Workspace(root.join(format!("work-{:032x}", rand::random::<u128>())));
     private_directory(&workspace.0)?;
-    let (checkout, revision, _) = crate::audit::staged(
+    let (checkout, metadata, _) = crate::audit::staged(
         "checkout",
         "Check out Git source",
         "Git source checked out.",
@@ -745,7 +962,7 @@ pub async fn build(
                 compose_path,
                 source,
                 app_id,
-                &revision,
+                &metadata,
                 &secret_files,
                 registry_config.as_deref(),
                 &secrets,
@@ -763,7 +980,7 @@ pub async fn build(
                 &checkout,
                 source,
                 app_id,
-                &revision,
+                &metadata,
                 secret_files,
                 registry_config,
                 &secrets,
@@ -777,7 +994,7 @@ pub async fn build(
     let image = images.values().next().cloned().unwrap_or_default();
     Ok(BuiltGitRelease {
         build: GitBuild {
-            revision,
+            revision: metadata.commit,
             images,
             status: "completed".into(),
             native_release: None,
@@ -792,7 +1009,7 @@ async fn build_dockerfile(
     checkout: &Path,
     source: &GitSource,
     app_id: &str,
-    revision: &str,
+    metadata: &GitMetadata,
     secret_files: BTreeMap<String, PathBuf>,
     registry_config: Option<PathBuf>,
     secrets: &crate::redaction::Secrets,
@@ -809,22 +1026,24 @@ async fn build_dockerfile(
     let text = std::fs::read_to_string(&dockerfile)?;
     let base_images =
         dockerfile_policy(&text, source.strict_build, source.build_target.as_deref())?;
+    let mut build_args = metadata.build_args();
+    build_args.extend(source.build_args.clone());
     let request = SourceBuild {
         context,
         dockerfile,
         tag: format!(
             "{}:{}-{:016x}",
             image_repository(app_id),
-            &revision[..12],
+            &metadata.commit[..12],
             rand::random::<u64>()
         ),
-        build_args: source.build_args.clone(),
+        secrets: secrets.with_build_args(&build_args),
+        build_args,
         secret_files,
         registry_config,
         base_images,
         strict: source.strict_build,
         target: source.build_target.clone(),
-        secrets: secrets.with_build_args(&source.build_args),
     };
     Ok(docker.build_source(&request).await?)
 }
