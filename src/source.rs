@@ -722,6 +722,7 @@ async fn checkout(
     revision: Option<&str>,
     root: &Path,
     history_since: Option<&str>,
+    resolve_metadata: bool,
 ) -> Result<(PathBuf, GitMetadata, Option<inspection::History>), SourceError> {
     let directory = workspace.join("checkout");
     let mut authentication = Vec::new();
@@ -836,8 +837,15 @@ async fn checkout(
         &["-C", path, "checkout", "--detach", "--force", &pinned],
     )
     .await?;
-    let metadata =
-        resolve_git_metadata(workspace, &authentication, path, &source.git_ref, pinned).await;
+    let metadata = if resolve_metadata {
+        resolve_git_metadata(workspace, &authentication, path, &source.git_ref, pinned).await
+    } else {
+        GitMetadata {
+            commit: pinned,
+            branch: None,
+            tag: None,
+        }
+    };
     std::fs::remove_dir_all(directory.join(".git"))?;
     check_tree(&directory)?;
     Ok((directory, metadata, history))
@@ -859,7 +867,7 @@ pub async fn native_checkout(
     let workspace = Workspace(root.join(format!("work-{:032x}", rand::random::<u128>())));
     private_directory(&workspace.0)?;
     let (checkout, metadata, _) =
-        checkout(&workspace.0, source, pinned_revision, root, None).await?;
+        checkout(&workspace.0, source, pinned_revision, root, None, true).await?;
     let context = contained_path(&checkout, &source.context)?;
     let files =
         crate::native::git::source_files(&context).map_err(|error| invalid(error.to_string()))?;
@@ -891,7 +899,7 @@ pub async fn build(
         "checkout",
         "Check out Git source",
         "Git source checked out.",
-        checkout(&workspace.0, source, pinned_revision, root, None),
+        checkout(&workspace.0, source, pinned_revision, root, None, true),
     )
     .await?;
     let mut secrets = crate::redaction::Secrets::default();
