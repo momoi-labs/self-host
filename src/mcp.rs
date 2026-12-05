@@ -451,9 +451,18 @@ fn backup_input() -> Value {
 fn backup_settings_input() -> Value {
     json!({
         "type": "object",
-        "properties": { "id": { "type": "string" } },
+        "properties": {
+            "id": { "type": "string" },
+            "enabled": { "type": "boolean", "description": "Turn scheduled backups on or off" },
+            "keep_days": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::postgres::backups::KEEP_DAYS_MAX,
+                "description": "How many days of backups to keep"
+            }
+        },
         "required": ["id"],
-        "additionalProperties": true
+        "additionalProperties": false
     })
 }
 

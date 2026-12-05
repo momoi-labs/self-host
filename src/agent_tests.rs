@@ -851,3 +851,20 @@ async fn an_agent_key_without_host_neither_sees_nor_uses_update_source() {
     let text = answer["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("403"), "{text}");
 }
+
+#[tokio::test]
+async fn backup_settings_declares_enabled_as_a_boolean() {
+    let (app, _) = setup().await;
+    let key = agent_key(&app, json!({"label": "claude", "kind": "agent"})).await;
+    let (_, answer) = rpc(&app, &key, "tools/list", json!({})).await;
+    let settings = answer["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "backup_settings")
+        .expect("backup_settings is listed")["inputSchema"]
+        .clone();
+    assert_eq!(settings["properties"]["enabled"]["type"], "boolean");
+    assert_eq!(settings["properties"]["keep_days"]["type"], "integer");
+    assert_eq!(settings["additionalProperties"], false);
+}
