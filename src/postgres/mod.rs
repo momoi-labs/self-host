@@ -31,7 +31,7 @@ use crate::{
     tasks,
 };
 
-pub const MAJORS: [u16; 3] = [16, 17, 18];
+pub const MAJORS: [u16; 4] = [16, 17, 18, 19];
 const ADMIN: &str = "sf_admin";
 const PASSWORD: &str = "SF_POSTGRES_PASSWORD";
 pub(crate) static DATABASES: Collection<Database> = Collection::new("managed-postgres");
@@ -871,8 +871,8 @@ pub(crate) fn official_image(major: u16) -> String {
     format!("postgres:{major}-bookworm")
 }
 
-/// The image a server runs while its backups are off: the current build of
-/// the custom image it was created from, or the official image.
+/// The current build of the custom image a server was created from, or the
+/// official image, which a new server runs until its Platform image is built.
 pub(crate) async fn server_image<S: StateStore>(
     state: &AppState<S>,
     definition: &Database,
@@ -920,12 +920,13 @@ pub(crate) fn template_with(
 ) -> Result<String, Error> {
     if !MAJORS.contains(&major) {
         return Err(Error::Invalid(
-            "Choose PostgreSQL major version 16, 17 or 18".into(),
+            "Choose PostgreSQL major version 16, 17, 18 or 19".into(),
         ));
     }
-    // PostgreSQL 18 stores its cluster in 18/docker under the image's new
-    // volume root. Keep the original mount for existing 16/17 Applications.
-    let volume_path = if major == 18 {
+    // PostgreSQL 18 and later store the cluster in <major>/docker under the
+    // image's new volume root. Keep the original mount for existing 16/17
+    // Applications.
+    let volume_path = if major >= 18 {
         "/var/lib/postgresql"
     } else {
         "/var/lib/postgresql/data"
@@ -1179,12 +1180,6 @@ pub(crate) async fn run<S: StateStore>(
     let result = execute(state, operation.clone()).await;
     if let Err(error) = &result {
         match &operation {
-            Operation::Provision { id, .. } => {
-                let _ = state
-                    .store
-                    .set_application_outcome(id, "failed", Some(ErrorReport::new(error)))
-                    .await;
-            }
             Operation::Connect { connection_id } | Operation::ApplyVariable { connection_id } => {
                 let _write = CONNECTION_WRITE.lock().await;
                 if let Ok(Some(mut c)) = CONNECTIONS.get(&state.store, connection_id).await
@@ -1212,47 +1207,84 @@ async fn execute<S: StateStore>(state: &AppState<S>, operation: Operation) -> Re
     let store = &state.store;
     match operation {
         Operation::Provision { id, recreate } => {
-            // A changed compose file is deployed; `compose_recreate` only
-            // restarts what the project file on disk already says.
-            let moved = recreate && backups::follow_custom_image(state, &id).await?;
-            let (_, app) = database(store, &id).await?;
-            ensure_image(state, &app.image).await?;
+            let failed = |error: &Error| {
+                let report = ErrorReport::new(error);
+                async {
+                    let _ = store
+                        .set_application_outcome(&id, "failed", Some(report))
+                        .await;
+                }
+            };
+            let prepared = async {
+                let moved = backups::follow_image(state, &id, recreate).await?;
+                let app = match moved.clone() {
+                    Some(app) => app,
+                    None => database(store, &id).await?.1,
+                };
+                ensure_image(state, &app.image).await?;
+                Ok::<_, Error>((app, moved.is_some()))
+            }
+            .await;
+            let (app, moved) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    if !recreate {
+                        failed(&error).await;
+                    }
+                    return Err(error);
+                }
+            };
             let label = if recreate {
                 "Recreating PostgreSQL container"
             } else {
                 "Starting PostgreSQL container"
             };
-            step(
-                state,
-                "container",
-                label,
-                "PostgreSQL container started with its persistent volume.",
-                async {
-                    if recreate && !moved {
-                        let project = apps::project_for(store, &app)
+            let deployed = async {
+                step(
+                    state,
+                    "container",
+                    label,
+                    "PostgreSQL container started with its persistent volume.",
+                    async {
+                        // A changed compose file is deployed; `compose_recreate` only
+                        // restarts what the project file on disk already says.
+                        if recreate && !moved {
+                            let project = apps::project_for(store, &app)
+                                .await
+                                .map_err(|e| Error::Runtime(e.to_string()))?;
+                            state
+                                .docker
+                                .compose_recreate(&project)
+                                .await
+                                .map_err(|e| Error::Runtime(e.to_string()))?;
+                            store.set_application_outcome(&id, "running", None).await?;
+                        } else {
+                            apps::finish_deploy(
+                                store,
+                                state.docker.as_ref(),
+                                state.routes.as_ref(),
+                                apps::PendingDeploy::managed_compose(app.clone()),
+                            )
                             .await
                             .map_err(|e| Error::Runtime(e.to_string()))?;
-                        state
-                            .docker
-                            .compose_recreate(&project)
-                            .await
-                            .map_err(|e| Error::Runtime(e.to_string()))?;
-                        store.set_application_outcome(&id, "running", None).await?;
-                    } else {
-                        apps::finish_deploy(
-                            store,
-                            state.docker.as_ref(),
-                            state.routes.as_ref(),
-                            apps::PendingDeploy::managed_compose(app),
-                        )
-                        .await
-                        .map_err(|e| Error::Runtime(e.to_string()))?;
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            wait_ready(state, &id).await?;
+                            if moved {
+                                let (_, mut current) = database(store, &id).await?;
+                                current.image = app.image.clone();
+                                current.compose = app.compose.clone();
+                                store.insert_application(&current).await?;
+                            }
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                wait_ready(state, &id).await
+            }
+            .await;
+            if let Err(error) = &deployed {
+                failed(error).await;
+            }
+            deployed?;
         }
         Operation::Connect { connection_id } => {
             let c = CONNECTIONS
@@ -2782,11 +2814,12 @@ mod tests {
     }
     #[test]
     fn template_has_durable_storage_and_no_listener_or_plain_credentials() {
-        assert_eq!(MAJORS, [16, 17, 18]);
+        assert_eq!(MAJORS, [16, 17, 18, 19]);
         for (major, mount) in [
             (16, "data:/var/lib/postgresql/data"),
             (17, "data:/var/lib/postgresql/data"),
             (18, "data:/var/lib/postgresql"),
+            (19, "data:/var/lib/postgresql"),
         ] {
             let yaml = template(major).unwrap();
             let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
@@ -2807,7 +2840,7 @@ mod tests {
             assert!(yaml.contains("${SF_POSTGRES_PASSWORD:?"));
         }
         assert!(template(15).is_err());
-        assert!(template(19).is_err());
+        assert!(template(20).is_err());
     }
     #[test]
     fn a_server_runs_the_custom_image_it_was_created_from() {

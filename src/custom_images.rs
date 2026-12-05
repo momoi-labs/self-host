@@ -362,6 +362,9 @@ pub struct Image {
 #[derive(Default)]
 pub(crate) struct Builds {
     records: Mutex<Option<Vec<Image>>>,
+    /// Held across a Platform build, so two Tasks that need the same image
+    /// build it once.
+    platform: Mutex<()>,
 }
 
 impl Builds {
@@ -875,6 +878,7 @@ pub(crate) async fn ensure_platform_image<S: StateStore>(
         build_checks: Vec::new(),
         dockerfile: Some(dockerfile.into()),
     };
+    let _build = state.custom_images.platform.lock().await;
     let image = {
         let mut records = state
             .custom_images
@@ -925,6 +929,32 @@ pub(crate) async fn ensure_platform_image<S: StateStore>(
     let tag = image.image.clone();
     run_build(state, image).await?;
     Ok(tag)
+}
+
+/// The tag `ensure_platform_image` would answer for `name` and `dockerfile`,
+/// without building: none when the Platform never built that image.
+pub(crate) async fn platform_image_tag<S: StateStore>(
+    state: &AppState<S>,
+    name: &str,
+    dockerfile: &str,
+) -> anyhow::Result<Option<String>> {
+    let recipe = Recipe {
+        name: name.into(),
+        template_id: None,
+        dependencies: Vec::new(),
+        setup: Vec::new(),
+        build_checks: Vec::new(),
+        dockerfile: Some(dockerfile.into()),
+    };
+    let records = state.custom_images.records(&state.store).await?;
+    Ok(records
+        .as_ref()
+        .and_then(|images| {
+            images
+                .iter()
+                .find(|image| image.platform && image.recipe.name == name)
+        })
+        .map(|image| recipe.image_tag(&image.id)))
 }
 
 /// Renders the file a builder recipe would build. The console calls this when

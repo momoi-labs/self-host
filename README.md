@@ -17,7 +17,7 @@ outside the Host is needed for that local setup.
   path, or a Git repository. Each Application answers at its own
   `https://<name>.home.lan`. A native Application runs as a process tree under
   its own account, with no container.
-- **Databases.** Managed PostgreSQL 16, 17 and 18 runs as a private container.
+- **Databases.** Managed PostgreSQL 16, 17, 18 and 19 runs as a private container.
   For each connection, the Platform creates a database and a login, and stores
   the connection in a variable the Application reads, usually `DATABASE_URL`.
   A server can run a custom image, for extensions the official image lacks.

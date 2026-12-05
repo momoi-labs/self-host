@@ -18,8 +18,8 @@ pub enum DbCommand {
         /// Database name
         #[arg(long)]
         name: String,
-        /// PostgreSQL major version: 16, 17 or 18 (default: 18)
-        #[arg(long, default_value_t = 18)]
+        /// PostgreSQL major version: 16, 17, 18 or 19 (default: 19)
+        #[arg(long, default_value_t = 19)]
         major: u16,
         /// Name of a custom image to run instead of the official one, for
         /// example one that installs an extension

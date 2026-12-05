@@ -15,7 +15,7 @@ export function NewDatabase({ reload, onCancel, onCreated }: {
   onCreated: (id: string) => void;
 }) {
   const [name, setName] = useState("");
-  const [major, setMajor] = useState(18);
+  const [major, setMajor] = useState(19);
   const [image, setImage] = useState<string | null>(null);
   // A failed read leaves the official image, which needs no custom image.
   // The Platform's own postgres-<major>-backups image is the official one with

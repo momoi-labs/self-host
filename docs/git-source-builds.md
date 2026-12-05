@@ -72,7 +72,7 @@ inherited users are refused there.
 
 ```dockerfile
 FROM debian:12
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && useradd --uid 1001 app
 USER 1001:1001
 CMD ["sleep", "infinity"]
