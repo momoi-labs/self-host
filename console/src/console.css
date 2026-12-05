@@ -373,7 +373,7 @@ fieldset.field { border: 0; margin: 0; padding: 0; min-inline-size: 0; }
 /* A phone fits the diagram's one column when the canvas gives back its margin. */
 @media (max-width: 720px) {
   .app-diagram .diagram-canvas { padding: var(--spacing-md); }
-  .app-diagram .diagram-node[data-accent] { min-inline-size: 0; }
+  .app-diagram .diagram-node[data-accent] { min-inline-size: auto; }
   .app-diagram .process-card { min-inline-size: 0; }
   .app-diagram .process-head { flex-wrap: wrap; }
 }
