@@ -56,7 +56,7 @@ export function DatabaseSummary({ app, apps, database, onOpenApp, onOpenConnecti
             <span className="group-section is-flat">
               <Fact icon="box" label="Image" value={app.image} />
               <Fact icon="plug" label="Port" value=":5432" />
-              <Fact icon="lock" label="Network" value={running ? "Private only" : undefined} empty="Not running" />
+              <Fact icon="lock" label="Network" value={running ? (connections.length && database?.backup_egress ? "Private, outbound for backups" : "Private only") : undefined} empty="Not running" />
             </span>
           </DiagramNode>
         </DiagramColumn>

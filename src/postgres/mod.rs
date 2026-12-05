@@ -848,6 +848,23 @@ pub async fn reserved_ports(store: &impl StateStore) -> Result<Vec<u16>, StoreEr
         .collect())
 }
 
+pub async fn backup_egress(store: &impl StateStore, id: &str) -> Result<bool, StoreError> {
+    let Some(settings) = backups::SETTINGS.get(store, id).await? else {
+        return Ok(false);
+    };
+    if settings.enabled {
+        return Ok(true);
+    }
+    match settings.change {
+        Some(change) if change.enable => {
+            crate::collection::TASKS
+                .exists(store, &change.task_id)
+                .await
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Database transport is separate from HTTP Publication. Only a validated
 /// Native Application reference enables this loopback-only socket.
 pub async fn native_publication(
@@ -2034,6 +2051,79 @@ mod tests {
             Arc::new(crate::dns_records::UnservedZone),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_backups_on_renders_its_own_bridge() {
+        let (_, state) = fixture().await;
+        let mut provider = state
+            .store
+            .get_application("provider")
+            .await
+            .unwrap()
+            .unwrap();
+        provider.network_policy = crate::store::NetworkPolicy::Private {
+            consumers: vec!["consumer".into()],
+        };
+        let mut settings = backups::default_settings("provider");
+        for enabled in [false, true] {
+            settings.enabled = enabled;
+            backups::SETTINGS
+                .upsert(&state.store, &settings)
+                .await
+                .unwrap();
+            let project = crate::apps::project_for(&state.store, &provider)
+                .await
+                .unwrap();
+            let doc: serde_yaml::Value = serde_yaml::from_str(&project.yaml).unwrap();
+            assert_eq!(
+                doc["networks"].get("default").is_some(),
+                enabled,
+                "{}",
+                project.yaml
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_egress_follows_enabled_backups_and_a_live_enable() {
+        let store = FakeStateStore::new();
+        assert!(!backup_egress(&store, "db").await.unwrap());
+        let mut settings = backups::default_settings("db");
+        settings.enabled = true;
+        backups::SETTINGS.upsert(&store, &settings).await.unwrap();
+        assert!(backup_egress(&store, "db").await.unwrap());
+
+        settings.enabled = false;
+        settings.change = Some(backups::Change {
+            task_id: "task".into(),
+            enable: true,
+        });
+        backups::SETTINGS.upsert(&store, &settings).await.unwrap();
+        assert!(!backup_egress(&store, "db").await.unwrap());
+
+        crate::collection::TASKS
+            .replace_all(
+                &store,
+                &[crate::tasks::Task {
+                    id: "task".into(),
+                    action: "backup".into(),
+                    subject: crate::audit::Subject::new("database", "db", "db"),
+                    api_name: None,
+                    status: "running".into(),
+                    work: crate::tasks::Work::Prune,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(backup_egress(&store, "db").await.unwrap());
+
+        settings.change = Some(backups::Change {
+            task_id: "task".into(),
+            enable: false,
+        });
+        backups::SETTINGS.upsert(&store, &settings).await.unwrap();
+        assert!(!backup_egress(&store, "db").await.unwrap());
     }
 
     #[tokio::test]

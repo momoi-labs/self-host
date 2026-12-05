@@ -228,6 +228,7 @@ export type DatabaseDetail = {
   connections: DatabaseConnection[];
   /** A newer build of the server's image exists; Recreate moves the server to it. */
   image_outdated?: boolean;
+  backup_egress?: boolean;
 };
 
 /** A workload `/health` names because it should be up and is not. */

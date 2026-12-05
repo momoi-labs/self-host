@@ -741,7 +741,7 @@ async fn detail<S: StateStore>(
         let readiness = state.docker.container_state(&container(&id)).await.ok().flatten().and_then(|s| s.health).unwrap_or_else(|| "unknown".into());
         let volume_bytes = state.volume_sizes.of(&state.docker, &definition.volume).await;
         let image_outdated = super::backups::image_outdated(&state, &definition, &app.image).await;
-        Ok(Json(serde_json::json!({"application_id": id, "major": definition.major, "volume": definition.volume, "volume_bytes": volume_bytes, "readiness": readiness, "status": app.status, "connections": connections, "image_outdated": image_outdated})))
+        Ok(Json(serde_json::json!({"application_id": id, "major": definition.major, "volume": definition.volume, "volume_bytes": volume_bytes, "readiness": readiness, "status": app.status, "connections": connections, "image_outdated": image_outdated, "backup_egress": super::backup_egress(&state.store, &id).await?})))
     }.await;
     match result {
         Ok(value) => crate::no_store(value.into_response()),

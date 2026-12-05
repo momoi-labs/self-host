@@ -141,6 +141,9 @@ encryption at rest when it has one.
 Turning backups on runs as a Task. It recreates the container on the server's
 image with the backup configuration, creates the repository, turns WAL
 archiving on and takes the first full backup. PostgreSQL restarts once.
+While backups are on, a server with consumers also joins its own bridge
+network, so pgBackRest can reach the bucket. No other Application joins that
+bridge, and the server still publishes no port.
 Turning backups off restarts it once more without the backup configuration
 and keeps the image. The repository stays in the bucket.
 
