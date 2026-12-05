@@ -1,5 +1,5 @@
 interface ImportMetaEnv {
-  readonly SELF_HOST_VERSION: string;
+  readonly SELF_HOST_BUILD: string;
 }
 
 interface ImportMeta {

@@ -29,7 +29,7 @@ import { Settings } from "./views/Settings.js";
 import { Host } from "./views/Host.js";
 
 export function App() {
-  const { apps, dnsSuffix, domain, healthy, degraded, failing, version, ready, reload } = usePlatform();
+  const { apps, dnsSuffix, domain, healthy, degraded, failing, ready, reload } = usePlatform();
   const { environments, ready: environmentsReady } = useEnvironments();
   const metrics = useMetrics();
   const [view, go] = useView();
@@ -113,7 +113,7 @@ export function App() {
       degraded={degraded}
       failing={failing}
       onOpenFailing={(id) => go({ view: "app", id })}
-      version={version}
+      version={import.meta.env.SELF_HOST_BUILD}
       overview={{
         href: "/console/",
         active: view.view === "overview",
