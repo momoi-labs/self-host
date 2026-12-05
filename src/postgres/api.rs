@@ -1152,7 +1152,7 @@ async fn remove<S: StateStore>(
         let _namespace = state.dns_records.lock_namespace().await;
         let _write = CONNECTION_WRITE.lock().await;
         let (_, app) = database(&state.store, &id).await?;
-        if request.confirm_name != app.name {
+        if !request.confirm_name.trim().eq_ignore_ascii_case(&app.name) {
             return Err(Error::Invalid(
                 "Type the database Application name to confirm removal".into(),
             ));
