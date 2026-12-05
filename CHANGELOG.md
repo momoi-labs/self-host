@@ -1,5 +1,28 @@
 # self-host
 
+## 0.26.0
+
+### Minor Changes
+
+- 1ff0ac1: Managed PostgreSQL adds PostgreSQL 19 and makes it the default for new
+  servers. The backups image and the PostgreSQL custom image template now
+  install the CA certificates, so pgBackRest can reach S3-compatible storage
+  over HTTPS. Turning backups on refuses a custom image without them and names
+  the lines to add.
+  
+  A new server now runs the Platform image `postgres-<major>-backups` from the
+  start, and keeps it when backups turn off. The database page says when a
+  newer build of the server's image exists, and its Update button recreates the
+  server on it. An existing server on the official image or an old backups
+  image moves the same way.
+
+### Patch Changes
+
+- 307f8d3: Upgrade the console to Kiso 1.17 and kiso-react 0.39, move to the SNES
+  neutral palette with mono technical text, segmented progress bars, small
+  rounded bracketed panels on a quiet guides background, and recolour the
+  brand lockup and symbol to match the new surfaces.
+
 ## 0.25.0
 
 ### Minor Changes
