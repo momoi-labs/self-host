@@ -19,3 +19,8 @@ run = [
   "pkill -f '[s]elf-host serve' || true",
   "cargo run -- serve",
 ]
+
+[tasks.deploy-snapshot]
+description = "Build this checkout for a Rex host and install it there"
+run = "bash scripts/deploy-snapshot.sh"
+tools = { zig = "0.13.0", "github:rust-cross/cargo-zigbuild" = "0.24.1" }
