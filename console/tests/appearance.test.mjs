@@ -36,7 +36,7 @@ const appearance = {
   "data-mark-scope": "panels",
   "data-shadow-scope": "first",
   "data-mark-clearance": "sheet",
-  "data-background-style": "guides",
+  "data-background-style": "solid",
   "data-background-strength": "quiet",
   "data-background-placement": "both",
   "data-diagram-background-style": "inherit",

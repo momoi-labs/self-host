@@ -110,7 +110,7 @@ Other components above live in `console/src/components/`.
   suffix under it.
 - Use solid rounded frames across panels and controls (`data-frame-scope="all"`),
   small corners, no shadows, medium bracket corner marks on the outermost
-  panel with sheet clearance, solid panels and a quiet guides background. A
+  panel with sheet clearance, solid panels and a solid page background. A
   panel inside another panel never casts a shadow and never draws corner
   marks. `data-shadow-scope="first"` scopes the shadow. Kiso has no such
   scope for corner marks, so `console.css` sets `--corner-mark: 0` on a
