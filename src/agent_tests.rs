@@ -868,3 +868,29 @@ async fn backup_settings_declares_enabled_as_a_boolean() {
     assert_eq!(settings["properties"]["keep_days"]["type"], "integer");
     assert_eq!(settings["additionalProperties"], false);
 }
+
+#[tokio::test]
+async fn disconnect_database_is_listed_and_calls_the_api() {
+    let (app, _) = setup().await;
+    let key = agent_key(&app, json!({"label": "claude", "kind": "agent"})).await;
+    let (_, answer) = rpc(&app, &key, "tools/list", json!({})).await;
+    let disconnect = answer["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "disconnect_database")
+        .expect("disconnect_database is listed")["inputSchema"]
+        .clone();
+    assert_eq!(disconnect["required"], json!(["id", "connection_id"]));
+
+    let (_, answer) = rpc(
+        &app,
+        &key,
+        "tools/call",
+        json!({"name": "disconnect_database", "arguments": {"id": "db", "connection_id": "c1"}}),
+    )
+    .await;
+    assert_eq!(answer["result"]["isError"], true, "{answer}");
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "404 Managed database or connection not found");
+}

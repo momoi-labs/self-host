@@ -163,6 +163,12 @@ const TOOLS: &[Tool] = &[
         input: connect_input,
     },
     Tool {
+        name: "disconnect_database",
+        description: "Disconnect an Application from a PostgreSQL server: the Platform revokes the connection's access and removes its variable. The database and its role stay on the server. Returns a task id.",
+        scope: Scope::DatabasesWrite,
+        input: disconnect_input,
+    },
+    Tool {
         name: "backup_now",
         description: "Back up a PostgreSQL server now. Returns a task id.",
         scope: Scope::DatabasesWrite,
@@ -466,6 +472,16 @@ fn backup_settings_input() -> Value {
     })
 }
 
+fn disconnect_input() -> Value {
+    object(
+        json!({
+            "id": { "type": "string", "description": "The PostgreSQL server's id" },
+            "connection_id": { "type": "string", "description": "The connection's id, as get_database lists it" }
+        }),
+        &["id", "connection_id"],
+    )
+}
+
 struct Call {
     method: Method,
     path: String,
@@ -649,6 +665,15 @@ fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
                 Some(body),
             )
         }
+        "disconnect_database" => call(
+            Method::DELETE,
+            format!(
+                "/databases/{}/connections/{}",
+                segment(args, "id")?,
+                segment(args, "connection_id")?
+            ),
+            None,
+        ),
         "backup_now" => call(
             Method::POST,
             format!("/databases/{}/backups", segment(args, "id")?),
