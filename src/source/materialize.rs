@@ -264,7 +264,7 @@ pub(super) async fn compose(
                 .get("image")
                 .ok_or_else(|| invalid("Compose service needs an image or build"))?;
             let image = docker
-                .pin_source_image(&string(image, "service image")?, registry)
+                .pin_source_image(&string(image, "service image")?, registry, redactions)
                 .await?;
             service.insert(Value::String("image".into()), Value::String(image.clone()));
             images.insert(name, image);

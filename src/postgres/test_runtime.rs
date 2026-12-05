@@ -93,8 +93,11 @@ impl DockerRuntime for PausedRemoval {
         &self,
         image: &str,
         registry_config: Option<&Path>,
+        secrets: &crate::redaction::Secrets,
     ) -> Result<String, DockerError> {
-        self.inner.pin_source_image(image, registry_config).await
+        self.inner
+            .pin_source_image(image, registry_config, secrets)
+            .await
     }
     async fn open_terminal(
         &self,

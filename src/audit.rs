@@ -435,11 +435,22 @@ pub(crate) struct JournalStages<S> {
     pub store: S,
     pub journal: std::sync::Arc<Journal>,
     pub event: String,
+    pub subject: String,
 }
 
 #[async_trait::async_trait]
 impl<S: StateStore> Stages for JournalStages<S> {
     async fn stage(&self, id: &str, label: &str, outcome: Option<Result<&str, &ErrorReport>>) {
+        let report = match outcome {
+            Some(Err(report)) => Some(
+                crate::postgres::runtime_report(&self.store, &self.subject, report.clone()).await,
+            ),
+            _ => None,
+        };
+        let outcome = match (&report, outcome) {
+            (Some(report), _) => Some(Err(report)),
+            (None, outcome) => outcome,
+        };
         if let Err(error) = self
             .journal
             .stage(&self.store, &self.event, id, label, outcome)
@@ -471,6 +482,8 @@ pub(crate) async fn staged<T, E: std::error::Error>(
     let Ok(stages) = STAGES.try_with(std::sync::Arc::clone) else {
         return work.await;
     };
+    let id: String = id.chars().take(64).collect();
+    let id = id.as_str();
     stages.stage(id, label, None).await;
     let result = STAGE.scope(id.to_owned(), work).await;
     let report = result.as_ref().err().map(|error| ErrorReport::new(error));
