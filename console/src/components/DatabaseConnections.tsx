@@ -79,11 +79,11 @@ export function DatabaseConnections({ app, apps, connections, loading, busy, fai
       {query || status !== "all" ? <Button size="sm" variant="ghost" onClick={() => { setQuery(""); setStatus("all"); }}>Clear filters</Button> : null}
     </div>}
     {!loading && !connections.length ? <Card><CardContent><EmptyState variant="first-run"><EmptyStateTitle>No connections</EmptyStateTitle><EmptyStateDescription>Connect an application, and it gets this server's URL in a variable.</EmptyStateDescription></EmptyState></CardContent></Card> : <TableFrame frame="none"><div className="table-scroll"><Table aria-label="Database connections" aria-busy={loading}>
-      <TableHeader><TableRow><TableHead>Application</TableHead><TableHead>Database</TableHead><TableHead>Variable</TableHead><TableHead>Status</TableHead><TableHead className="col-tight">Actions</TableHead></TableRow></TableHeader>
-      <TableBody>{loading ? <TableRow>{[0, 1, 2, 3, 4].map((cell) => <TableCell key={cell}><Skeleton /></TableCell>)}</TableRow> : visible.length ? visible.map((connection) => <TableRow key={connection.id} aria-selected={selected?.id === connection.id}>
+      <TableHeader><TableRow><TableHead>Application</TableHead><TableHead className="wide-only">Database</TableHead><TableHead className="wide-only">Variable</TableHead><TableHead>Status</TableHead><TableHead className="col-tight">Actions</TableHead></TableRow></TableHeader>
+      <TableBody>{loading ? <TableRow>{[0, 1, 2, 3, 4].map((cell) => <TableCell key={cell} className={cell === 1 || cell === 2 ? "wide-only" : undefined}><Skeleton /></TableCell>)}</TableRow> : visible.length ? visible.map((connection) => <TableRow key={connection.id} aria-selected={selected?.id === connection.id}>
         <TableCell><div className="stack-xs"><strong>{appName(connection)}</strong><span className="muted">{apps.find((candidate) => candidate.id === connection.consumer_application_id)?.runtime?.kind === "native" ? "Native process" : "Container"}</span></div></TableCell>
-        <TableCell className="mono">{connection.database}</TableCell>
-        <TableCell className="mono">{connection.variable}</TableCell>
+        <TableCell className="wide-only mono">{connection.database}</TableCell>
+        <TableCell className="wide-only mono">{connection.variable}</TableCell>
         <TableCell><StatusBadge tone={connection.status === "ready" ? "success" : connection.status === "failed" ? "danger" : "neutral"}>{statusLabel(connection.status)}</StatusBadge></TableCell>
         <TableCell className="col-tight"><DropdownMenu><DropdownMenuTrigger asChild><Button size="sm" variant="ghost" className="btn-icon" aria-label={`Actions for ${appName(connection)}`}><Icon name="more" /></Button></DropdownMenuTrigger>
           <DropdownMenuContent align="end">
