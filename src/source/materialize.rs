@@ -91,6 +91,7 @@ pub(super) async fn compose(
     revision: &str,
     secrets: &BTreeMap<String, PathBuf>,
     registry: Option<&Path>,
+    redactions: &crate::redaction::Secrets,
     docker: &(impl DockerRuntime + ?Sized),
     images: &mut BTreeMap<String, String>,
 ) -> Result<String, SourceError> {
@@ -241,6 +242,7 @@ pub(super) async fn compose(
                     &revision[..12],
                     rand::random::<u64>()
                 ),
+                secrets: redactions.with_build_args(&args),
                 build_args: args,
                 secret_files: secrets.clone(),
                 registry_config: registry.map(Path::to_path_buf),
@@ -248,7 +250,13 @@ pub(super) async fn compose(
                 strict: source.strict_build,
                 target: None,
             };
-            let image = docker.build_source(&request).await?;
+            let image = crate::audit::staged(
+                &format!("build-{name}"),
+                &format!("Build {name}"),
+                "Image built.",
+                docker.build_source(&request),
+            )
+            .await?;
             service.insert(Value::String("image".into()), Value::String(image.clone()));
             images.insert(name, image);
         } else {

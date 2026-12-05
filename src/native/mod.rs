@@ -17,7 +17,6 @@ pub mod metrics;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod mise;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod redaction;
 pub mod supervision;
 pub mod terminal;
 

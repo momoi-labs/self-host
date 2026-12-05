@@ -1,7 +1,7 @@
 //! A small, durable history of authenticated mutations and task results.
 //! Only action metadata, safe progress observations and failures are recorded. Request
-//! bodies, credentials, environment values and build output never enter the
-//! audit history.
+//! bodies, credentials and environment values never enter the audit history;
+//! build output enters a stage log only bounded and with its secrets cut out.
 //!
 //! An event is the record of a task: it is `pending` from the moment the
 //! request is accepted, `running` once the scheduler starts it, and
@@ -304,8 +304,9 @@ impl Journal {
         Ok(())
     }
 
-    /// Appends a log to the running stage `id`, keeping its last
-    /// `STAGE_LOG_LINES` lines, each cut to 1024 characters.
+    /// Appends a log to the running stage `id`. Across every call the stage
+    /// keeps its last `STAGE_LOG_LINES` lines, each cut to 1024 characters,
+    /// and one line counting what it dropped.
     pub(crate) async fn stage_log<S: StateStore>(
         &self,
         store: &S,
@@ -327,18 +328,25 @@ impl Journal {
         }) else {
             return Ok(());
         };
-        let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).collect();
-        let skipped = lines.len().saturating_sub(STAGE_LOG_LINES);
-        if skipped > 0 {
+        let mut omitted = 0;
+        let mut lines = std::collections::VecDeque::new();
+        for line in stage.output.drain(..).chain(log.lines().map(str::to_owned)) {
+            if let Some(count) = omitted_count(&line) {
+                omitted += count;
+            } else if !line.trim().is_empty() {
+                lines.push_back(line.chars().take(1024).collect::<String>());
+                if lines.len() > STAGE_LOG_LINES {
+                    lines.pop_front();
+                    omitted += 1;
+                }
+            }
+        }
+        if omitted > 0 {
             stage
                 .output
-                .push(format!("… {skipped} earlier lines omitted"));
+                .push(format!("… {omitted} earlier lines omitted"));
         }
-        stage.output.extend(
-            lines[skipped..]
-                .iter()
-                .map(|line| line.chars().take(1024).collect::<String>()),
-        );
+        stage.output.extend(lines);
         event.updated_at = Some(timestamp());
         store.put_audit_event(&row(&event)?).await
     }
@@ -407,6 +415,79 @@ impl Journal {
         }
         event.updated_at = Some(at);
         store.put_audit_event(&row(&event)?).await
+    }
+}
+
+fn omitted_count(line: &str) -> Option<usize> {
+    line.strip_prefix("… ")?
+        .strip_suffix(" earlier lines omitted")?
+        .parse()
+        .ok()
+}
+
+#[async_trait::async_trait]
+pub(crate) trait Stages: Send + Sync {
+    async fn stage(&self, id: &str, label: &str, outcome: Option<Result<&str, &ErrorReport>>);
+    async fn log(&self, id: &str, log: &str);
+}
+
+pub(crate) struct JournalStages<S> {
+    pub store: S,
+    pub journal: std::sync::Arc<Journal>,
+    pub event: String,
+}
+
+#[async_trait::async_trait]
+impl<S: StateStore> Stages for JournalStages<S> {
+    async fn stage(&self, id: &str, label: &str, outcome: Option<Result<&str, &ErrorReport>>) {
+        if let Err(error) = self
+            .journal
+            .stage(&self.store, &self.event, id, label, outcome)
+            .await
+        {
+            tracing::warn!(%error, event = %self.event, "Could not record a Task stage");
+        }
+    }
+    async fn log(&self, id: &str, log: &str) {
+        if let Err(error) = self
+            .journal
+            .stage_log(&self.store, &self.event, id, log)
+            .await
+        {
+            tracing::warn!(%error, event = %self.event, "Could not record a Task stage log");
+        }
+    }
+}
+
+tokio::task_local! { pub(crate) static STAGES: std::sync::Arc<dyn Stages>; }
+tokio::task_local! { static STAGE: String; }
+
+pub(crate) async fn staged<T, E: std::error::Error>(
+    id: &str,
+    label: &str,
+    completed: &str,
+    work: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Ok(stages) = STAGES.try_with(std::sync::Arc::clone) else {
+        return work.await;
+    };
+    stages.stage(id, label, None).await;
+    let result = STAGE.scope(id.to_owned(), work).await;
+    let report = result.as_ref().err().map(|error| ErrorReport::new(error));
+    let outcome = match &report {
+        Some(error) => Err(error),
+        None => Ok(completed),
+    };
+    stages.stage(id, label, Some(outcome)).await;
+    result
+}
+
+pub(crate) async fn stage_output(log: &str) {
+    if let (Ok(stages), Ok(id)) = (
+        STAGES.try_with(std::sync::Arc::clone),
+        STAGE.try_with(Clone::clone),
+    ) {
+        stages.log(&id, log).await;
     }
 }
 
@@ -1161,6 +1242,44 @@ mod tests {
         assert_eq!(events[0].status, "failed");
         assert_eq!(events[0].error, failed.error);
         assert_eq!(events[0].finished_at, failed.finished_at);
+    }
+
+    #[tokio::test]
+    async fn repeated_stage_logs_keep_one_bounded_tail() {
+        let store = FakeStateStore::new();
+        let journal = Journal::default();
+        let running = sample("running", "Git build running.");
+        journal
+            .upsert(&store, running.clone(), RETENTION)
+            .await
+            .unwrap();
+        journal
+            .stage(&store, &running.id, "build", "Build image", None)
+            .await
+            .unwrap();
+        for batch in 0..5 {
+            let log: Vec<String> = (0..150)
+                .map(|line| format!("#{batch}-{line} {}", "x".repeat(2000)))
+                .collect();
+            journal
+                .stage_log(&store, &running.id, "build", &log.join("\n"))
+                .await
+                .unwrap();
+        }
+        let output = read(&store)
+            .await
+            .unwrap()
+            .remove(0)
+            .progress
+            .unwrap()
+            .stages[0]
+            .output
+            .clone();
+        assert_eq!(output.len(), STAGE_LOG_LINES + 1);
+        assert_eq!(output[0], "… 351 earlier lines omitted");
+        assert!(output[1].starts_with("#2-50 "));
+        assert!(output.last().unwrap().starts_with("#4-149 "));
+        assert!(output.iter().all(|line| line.chars().count() <= 1024));
     }
 
     #[tokio::test]

@@ -102,3 +102,28 @@ export function eventSource(event: Pick<PlatformEvent, "actorKind" | "via">): "M
   if (event.actorKind === "agent") return "Agent";
   return null;
 }
+
+export type RunStage = Omit<OperationStage, "status"> & { status: PlatformEvent["status"] };
+
+export function runStages(event: PlatformEvent, label: string): RunStage[] {
+  const recorded: RunStage[] = event.progress?.stages ?? [];
+  if (!recorded.length) return [{
+    id: event.id, label, status: event.status,
+    startedAt: event.startedAt ?? event.occurredAt, finishedAt: event.finishedAt,
+    output: [event.description], error: event.error,
+  }];
+  if (event.status !== "failed" || recorded.some((stage) => stage.status === "failed")) return recorded;
+  const last = recorded[recorded.length - 1];
+  return [...recorded, {
+    id: `${event.id}-result`, label: "Finish", status: "failed",
+    startedAt: last.finishedAt ?? last.startedAt, finishedAt: event.finishedAt,
+    output: [], error: event.error,
+  }];
+}
+
+export function shownStage(stages: RunStage[], chosen: string | null): RunStage {
+  return stages.find((stage) => stage.id === chosen)
+    ?? stages.find((stage) => stage.status === "failed")
+    ?? stages.find((stage) => stage.status === "running")
+    ?? stages[stages.length - 1];
+}

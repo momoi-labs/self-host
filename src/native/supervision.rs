@@ -353,7 +353,7 @@ pub(crate) mod host {
             .context("native startup refused by N1; check the account, working directory, command and cgroup delegation")?;
         let mut readers = Vec::new();
         let (output, chunks) = std::sync::mpsc::sync_channel(16);
-        let redactor = super::super::redaction::Redactor::new(&definition.environment);
+        let redactor = crate::redaction::Redactor::new(&definition.environment);
         let logger = std::thread::spawn(move || redactor.forward(chunks, std::io::stdout()));
         pipes(&mut main, &mut readers, &output);
         let outcome = (|| -> Result<()> {

@@ -26,7 +26,7 @@ pub struct Process {
 /// Replaces every non-empty Variable value in the command lines with the
 /// same matcher that redacts native output before it reaches the log.
 pub fn redact(processes: &mut [Process], environment: &[(String, String)]) {
-    let redactor = crate::native::redaction::Redactor::new(environment);
+    let redactor = crate::redaction::Redactor::new(environment);
     for process in processes {
         let redacted = redactor.clone().push(process.command.as_bytes(), true);
         process.command = String::from_utf8_lossy(&redacted).into_owned();
