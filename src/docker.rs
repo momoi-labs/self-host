@@ -1873,6 +1873,7 @@ pub struct FakeDocker {
     /// Containers that exist but are not running, with their exit code — a
     /// service that fell over at startup.
     pub exited: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, i64>>>,
+    pub restarting: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// When set, `compose_up` fails with this message.
     pub compose_failure: Option<String>,
     /// When set, `run_application` fails with this message — a Host that
@@ -1906,6 +1907,7 @@ impl FakeDocker {
             unreachable: None,
             projects: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             stopped: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
+            restarting: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             exited: std::sync::Arc::new(std::sync::Mutex::new(Default::default())),
             compose_failure: None,
             run_failure: None,
@@ -2172,6 +2174,14 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn container_state(&self, name: &str) -> Result<Option<ContainerState>, DockerError> {
+        if self.restarting.lock().unwrap().contains(name) {
+            return Ok(Some(ContainerState {
+                status: "restarting".into(),
+                exit_code: 1,
+                restarts: 3,
+                health: None,
+            }));
+        }
         if !self.known_container(name) {
             return Ok(None);
         }

@@ -814,6 +814,21 @@ async fn connect<S: StateStore>(
             .is_some()
             || managed_variable(&state.store, &consumer.id, &request.variable).await?
         {
+            if let Some(held) = CONNECTIONS.list(&state.store).await?.into_iter().find(|c| {
+                c.status == "failed"
+                    && c.consumer_application_id == consumer.id
+                    && c.variable == request.variable
+            }) {
+                let holder = state
+                    .store
+                    .get_application(&held.database_application_id)
+                    .await?
+                    .map_or(held.database_application_id, |app| app.name);
+                return Err(Error::Conflict(format!(
+                    "A failed connection to {holder} holds {}. Disconnect it, then connect again",
+                    request.variable
+                )));
+            }
             return Err(Error::Conflict(
                 "That Variable already has a value or a managed connection. Choose another name"
                     .into(),
@@ -945,6 +960,28 @@ async fn disconnect<S: StateStore>(
         let mut c = connection(&state.store, &id, &connection_id).await?;
         if c.status == "revoked" {
             return Err(Error::Conflict("This connection is already revoked".into()));
+        }
+        if let Some(consumer) = state
+            .store
+            .get_application(&c.consumer_application_id)
+            .await?
+            && matches!(consumer.runtime, Runtime::Container)
+        {
+            for (_, container) in crate::apps::containers_of(&consumer) {
+                let restarting = state
+                    .docker
+                    .container_state(&container)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.status == "restarting");
+                if restarting {
+                    return Err(Error::Conflict(format!(
+                        "Stop {}, then disconnect again",
+                        consumer.name
+                    )));
+                }
+            }
         }
         c.status = "revoking".into();
         CONNECTIONS.upsert(&state.store, &c).await?;

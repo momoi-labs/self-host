@@ -55,6 +55,24 @@ fn inspect(
     }))
 }
 
+fn restarting(
+    container: &str,
+    run: &mut impl FnMut(&[&str], &str) -> Result<Output, DockerError>,
+) -> Result<bool, DockerError> {
+    let output = run(
+        &[
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            "{{.State.Restarting}}",
+            container,
+        ],
+        "failed to inspect container state",
+    )?;
+    Ok(output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
 pub(super) fn reconcile(
     container: &str,
     networks: &[String],
@@ -95,6 +113,7 @@ pub(super) fn reconcile(
             match inspect(&current.id, &mut run)? {
                 None => return Ok(()),
                 Some(observed) if observed.networks.contains_key(network) == granted => {}
+                Some(_) if granted && restarting(&current.id, &mut run)? => {}
                 Some(_) => return Err(DockerError::refused(step, &output)),
             }
         }
@@ -231,6 +250,33 @@ mod tests {
             ],
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_failed_grant_waits_for_a_restarting_container_only() {
+        for (state, ok) in [("true", true), ("false", false)] {
+            let (result, commands) = replay(
+                &["sf-private-db"],
+                vec![
+                    membership(&[]),
+                    output(false, "network sandbox not found"),
+                    membership(&[]),
+                    output(true, &format!("{state}\n")),
+                ],
+            );
+            assert_eq!(result.is_ok(), ok, "restarting {state}: {result:?}");
+            assert_eq!(commands[3][4], "{{.State.Restarting}}");
+        }
+        let (result, commands) = replay(
+            &[],
+            vec![
+                membership(&["sf-private-db"]),
+                output(false, "network sandbox not found"),
+                membership(&["sf-private-db"]),
+            ],
+        );
+        assert!(result.is_err(), "a failed revoke must fail: {result:?}");
+        assert_eq!(commands.len(), 3);
     }
 
     #[test]
