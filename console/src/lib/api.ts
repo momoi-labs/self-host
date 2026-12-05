@@ -44,6 +44,6 @@ export function api(path: string, init: RequestInit = {}): Promise<Response> {
  */
 export async function readJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   const res = await api(path, { signal });
-  if (!res.ok) throw await failureOf(res);
+  if (!res.ok) throw { ...(await failureOf(res)), status: res.status };
   return (await res.json()) as T;
 }
