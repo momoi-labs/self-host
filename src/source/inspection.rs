@@ -103,7 +103,7 @@ pub async fn inspect(
     let workspace = Workspace(root.join(format!("work-{:032x}", rand::random::<u128>())));
     super::private_directory(&workspace.0)?;
     let (checkout, metadata, history) =
-        super::checkout(&workspace.0, source, None, root, since).await?;
+        super::checkout(&workspace.0, source, None, root, since, false).await?;
     let mut result = inspect_checkout(&checkout, source)?;
     result.revision = metadata.commit;
     result.history = history;
