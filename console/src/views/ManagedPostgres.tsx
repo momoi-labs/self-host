@@ -23,11 +23,13 @@ import { DatabaseSummary } from "../components/DatabaseSummary.js";
 
 export function ManagedPostgres({ app, apps, metrics, reload, onRemoved, onOpenApp }: { app: App; apps: App[]; metrics: Metrics | null; reload: () => Promise<App[]>; onRemoved: () => void; onOpenApp: (id: string) => void }) {
   const notify = useToast();
-  const detail = useQuery({ ...databaseQuery(app.id), refetchInterval: 3000 });
-  const imports = useQuery({ ...databaseImportsQuery(app.id), refetchInterval: 3000 });
+  const [removalTask, setRemovalTask] = useState<string | null>(null);
+  const detail = useQuery({ ...databaseQuery(app.id), refetchInterval: removalTask ? false : 3000 });
+  const imports = useQuery({ ...databaseImportsQuery(app.id), refetchInterval: removalTask ? false : 3000 });
   const refetchImports = useCallback(() => { void imports.refetch(); }, [imports.refetch]);
   const database = detail.data ?? null;
-  const loadFailure = detail.error ? asReport(detail.error) : null;
+  const gone = (detail.error as { status?: number } | null)?.status === 404;
+  const loadFailure = detail.error && !gone ? asReport(detail.error) : null;
   const { refetch: load } = detail;
   const [failure, setFailure] = useState<Report | null>(null);
   const [tab, setTab] = useState(app.status === "pending" ? "last-operation" : "summary");
@@ -46,7 +48,11 @@ export function ManagedPostgres({ app, apps, metrics, reload, onRemoved, onOpenA
   const taskBusy = Boolean(taskId && !acceptedTask) || currentTask?.status === "pending" || currentTask?.status === "running";
   const phase = currentTask?.progress?.stages.find((stage) => stage.status === "running")?.label ?? (currentTask !== acceptedTask ? "Applying variable" : operationLabel);
 
-  useEffect(() => { if (!taskId || !currentTask || taskBusy || handledTasks.current.has(currentTask.id)) return; handledTasks.current.add(currentTask.id); void load(); void reload().then((next) => { if (!next.some((candidate) => candidate.id === app.id)) onRemoved(); }); }, [currentTask, taskId, taskBusy, app.id, load, reload, onRemoved]);
+  const left = useRef(false);
+  const leave = useCallback(() => { if (left.current) return; left.current = true; onRemoved(); void reload(); }, [onRemoved, reload]);
+  useEffect(() => { if (gone) leave(); }, [gone, leave]);
+
+  useEffect(() => { if (!taskId || !currentTask || taskBusy || handledTasks.current.has(currentTask.id)) return; handledTasks.current.add(currentTask.id); if (currentTask.id === removalTask) { if (currentTask.status === "completed") { leave(); return; } setRemovalTask(null); } void load(); void reload().then((next) => { if (!next.some((candidate) => candidate.id === app.id)) onRemoved(); }); }, [currentTask, taskId, taskBusy, removalTask, app.id, load, reload, onRemoved, leave]);
 
   async function operation(path: string, method: string, body?: object | File): Promise<string | false> {
     if (busy || taskBusy) return false;
@@ -60,6 +66,7 @@ export function ManagedPostgres({ app, apps, metrics, reload, onRemoved, onOpenA
       setOperationLabel(path.endsWith("/import") ? "Importing" : path.includes("/connections") ? method === "DELETE" ? "Disconnecting" : "Connecting" : path.endsWith("/stop") ? "Stopping" : path.endsWith("/start") ? "Starting" : path.endsWith("/restart") ? "Restarting" : path.endsWith("/redeploy") ? "Recreating" : "Removing");
       // An import's steps show on the Imports tab, next to the list it joins.
       setTaskId(accepted.task_id); setTab("last-operation"); reloadEvents();
+      if (method === "DELETE" && path === `/databases/${app.id}`) { setRemovalTask(accepted.task_id); return accepted.task_id; }
       await load(); await reload();
       return accepted.task_id;
     } catch (error) { setFailure(asReport(error)); return false; }

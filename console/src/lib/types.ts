@@ -4,6 +4,7 @@ import type { ImageDependency } from "./customImageTemplates.js";
 export type Report = {
   error: string;
   caused_by: string[];
+  status?: number;
 };
 
 export type ServiceState = {
