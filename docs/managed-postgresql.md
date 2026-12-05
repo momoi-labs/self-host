@@ -64,14 +64,18 @@ offered again under **Existing database**.
 
 ## Extensions and custom images
 
-The official image has the extensions PostgreSQL ships with. For any other
-extension, run the server from a custom image:
+A new server runs the Platform image `postgres-<major>-backups`: the official
+image plus pgBackRest and the CA certificates. The creation Task builds it
+when the Host does not have it yet, so the first server of each major version
+needs the Host to reach Docker Hub and the Debian package mirrors. It has the
+extensions PostgreSQL ships with. For any other extension, run the server from
+a custom image:
 
 1. Under **Custom images**, choose **New image** and the **PostgreSQL**
-   template. The template is a Dockerfile: the official image plus pgBackRest,
-   with a commented example of an extension package.
+   template. The template is a Dockerfile: the official image plus pgBackRest
+   and the CA certificates, with a commented example of an extension package.
 2. Set the version in `FROM` to the major version of the server. Add the
-   extension's package, for example `postgresql-17-pgvector`. Then **Save and
+   extension's package, for example `postgresql-19-pgvector`. Then **Save and
    build**.
 3. Under **New database**, pick the image in the **Image** field. From the
    CLI: `self-host db create --name main --major 17 --image <image name>`.
@@ -84,9 +88,9 @@ build is ready, press **Recreate** on the server. Recreate moves the server to
 the image's current build and keeps the volume. A custom image a server uses
 cannot be deleted.
 
-Backups need pgBackRest in the image. The template installs it. If you remove
-it, or write the Dockerfile yourself without it, turning backups on fails and
-names the lines to add.
+Backups need pgBackRest and the CA certificates in the image. The template
+installs both. If you remove them, or write the Dockerfile yourself without
+them, turning backups on fails and names the lines to add.
 
 ## Persistence and removal
 
@@ -95,8 +99,8 @@ using the same selected major version. Ordinary Application configuration
 cannot replace the managed image, Compose definition or credentials.
 
 PostgreSQL 16 and 17 keep their named volume at `/var/lib/postgresql/data`.
-PostgreSQL 18 mounts it at `/var/lib/postgresql`, with the cluster under
-`/var/lib/postgresql/18/docker`, following the
+PostgreSQL 18 and 19 mount it at `/var/lib/postgresql`, with the cluster under
+`/var/lib/postgresql/<major>/docker`, following the
 [official image's storage layout](https://hub.docker.com/_/postgres#pgdata).
 Existing 16 and 17 volumes keep their original layout and major version.
 
@@ -134,20 +138,24 @@ encryption at rest when it has one.
 3. On the server's **Backups** tab, check **Back up this server**, set the
    days to keep, then **Save**.
 
-Turning backups on runs as a Task. It builds the custom image
-`postgres-<major>-backups` (the official image plus pgBackRest), recreates the
-container with it, creates the repository, turns WAL archiving on and takes
-the first full backup. PostgreSQL restarts once. Turning backups off restarts
-it once more and puts the official image back. The repository stays in the
-bucket.
+Turning backups on runs as a Task. It recreates the container on the server's
+image with the backup configuration, creates the repository, turns WAL
+archiving on and takes the first full backup. PostgreSQL restarts once.
+Turning backups off restarts it once more without the backup configuration
+and keeps the image. The repository stays in the bucket.
 
 Custom images lists `postgres-<major>-backups` with a **Platform** badge. The
 Platform writes and rebuilds it, so the console shows it read-only and the API
-answers 409 to an edit.
+answers 409 to an edit. When an upgrade changes that image, or a server still
+runs the official image, the page of a running server shows **A newer
+PostgreSQL image is available**. **Update** runs Recreate: it builds the new
+image and moves the server to it. The volume stays. If the build fails, the
+server keeps running on its old image and the message stays.
 
 A server created from a custom image keeps that image with backups on and
-off. The Task checks that the image has pgBackRest and builds nothing. A
-server restored from its backups runs the same custom image.
+off. The Task checks that the image has pgBackRest and the CA certificates,
+and builds nothing. A server restored from its backups runs the same custom
+image.
 
 ### Schedule and retention
 
@@ -355,8 +363,8 @@ Every endpoint requires Operator authentication. Mutations return a Task id.
 
 | Endpoint | Request or result |
 | --- | --- |
-| `POST /databases` | `{ "name": "database", "major": 18 }`; optional `"custom_image": "<custom image id>"` runs that image in place of the official one. It must be built and run the same major version |
-| `GET /databases/{id}` | Version, volume, readiness and connection metadata |
+| `POST /databases` | `{ "name": "database", "major": 19 }`; optional `"custom_image": "<custom image id>"` runs that image in place of the Platform one. It must be built and run the same major version |
+| `GET /databases/{id}` | Version, volume, readiness, connection metadata and `image_outdated` |
 | `POST /databases/{id}/redeploy` | Recreate the container and check readiness |
 | `POST /databases/{id}/connections` | `{ "consumer_application_id": "...", "variable": "DATABASE_URL", "database": { "new": "mochi_cut" } }`; `{ "existing": "mochi_cut" }` joins a database the Platform made; without `database` the name is generated |
 | `GET /databases/{id}/databases` | None; answers the consumer databases the Platform made on the running server, each with `name`, `standalone` (an import made it) and `consumers` |

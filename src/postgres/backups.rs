@@ -627,9 +627,9 @@ async fn must(args: &[String], failure: &str) -> Result<String, Error> {
 
 /// The file the Platform's custom image is built from: the official image
 /// and the `pgbackrest` package of the apt repository it already uses.
-fn dockerfile(major: u16) -> String {
+pub(super) fn dockerfile(major: u16) -> String {
     format!(
-        "FROM postgres:{major}-bookworm\nRUN apt-get update \\\n && apt-get install -y --no-install-recommends pgbackrest \\\n && rm -rf /var/lib/apt/lists/*\n"
+        "FROM postgres:{major}-bookworm\nRUN apt-get update \\\n && apt-get install -y --no-install-recommends pgbackrest ca-certificates \\\n && rm -rf /var/lib/apt/lists/*\n"
     )
 }
 
@@ -656,22 +656,24 @@ pub(super) async fn runs_major(image: &str, major: u16) -> Result<(), Error> {
     }
 }
 
-/// Refuses a custom image without pgBackRest, and says what to add to it.
+/// Refuses a custom image without pgBackRest or the CA certificates it needs
+/// to reach the backup storage over HTTPS, and says what to add to it.
 async fn has_pgbackrest(image: &str, major: u16) -> Result<(), Error> {
     let output = run_docker(&[
         "run".into(),
         "--rm".into(),
         "--entrypoint".into(),
-        "pgbackrest".into(),
+        "sh".into(),
         image.into(),
-        "version".into(),
+        "-c".into(),
+        "pgbackrest version && test -s /etc/ssl/certs/ca-certificates.crt".into(),
     ])
     .await?;
     if output.status.success() {
         return Ok(());
     }
     Err(Error::Conflict(format!(
-        "The custom image of this server has no pgBackRest. Add this to its Dockerfile under Custom images, save it to rebuild it, then retry:\n{}",
+        "The custom image of this server has no pgBackRest or no CA certificates. Add this to its Dockerfile under Custom images, save it to rebuild it, then retry:\n{}",
         dockerfile(major)
             .lines()
             .skip(1)
@@ -680,32 +682,38 @@ async fn has_pgbackrest(image: &str, major: u16) -> Result<(), Error> {
     )))
 }
 
-/// Moves a server created from a custom image to the image's current build,
-/// so an edited and rebuilt image reaches the server when it is recreated.
-/// Says whether the server's compose file changed.
-pub(super) async fn follow_custom_image<S: StateStore>(
+/// The server's record moved to the current build of its image, so an edited
+/// custom image, or a Platform image whose Dockerfile changed in an upgrade,
+/// reaches the server when it is created or recreated. Nothing is saved: the
+/// caller saves the record once the new container runs. None when the server
+/// already runs the current build, and for a new server on a custom image,
+/// which keeps the build its create request checked.
+pub(super) async fn follow_image<S: StateStore>(
     state: &AppState<S>,
     id: &str,
-) -> Result<bool, Error> {
+    recreate: bool,
+) -> Result<Option<apps::ApplicationRecord>, Error> {
     let store = &state.store;
     let (definition, mut app) = database(store, id).await?;
-    if definition.custom_image.is_none() {
-        return Ok(false);
+    if !recreate && definition.custom_image.is_some() {
+        return Ok(None);
     }
-    let tag = super::server_image(state, &definition).await?;
+    let enabled = settings(store, id).await?.enabled;
+    let tag = current_image(state, &definition).await?;
     if tag == app.image {
-        return Ok(false);
+        return Ok(None);
     }
     step(
         state,
         "custom-image",
-        "Moving to the current build of the custom image",
-        "The server uses the current build of its custom image.",
+        "Moving to the current build of the image",
+        "The server uses the current build of its image.",
         async {
-            runs_major(&tag, definition.major).await?;
-            let enabled = settings(store, id).await?.enabled;
-            if enabled {
-                has_pgbackrest(&tag, definition.major).await?;
+            if definition.custom_image.is_some() {
+                runs_major(&tag, definition.major).await?;
+                if enabled {
+                    has_pgbackrest(&tag, definition.major).await?;
+                }
             }
             let dir = storage::conf_dir(id);
             app.compose = Some(template_with(
@@ -714,8 +722,7 @@ pub(super) async fn follow_custom_image<S: StateStore>(
                 enabled.then_some(dir.as_path()),
             )?);
             app.image = tag;
-            store.insert_application(&app).await?;
-            Ok(true)
+            Ok(Some(app))
         },
     )
     .await
@@ -742,13 +749,23 @@ async fn image<S: StateStore>(
         )
         .await;
     }
+    platform_image(state, major).await
+}
+
+fn platform_image_name(major: u16) -> String {
+    format!("postgres-{major}-backups")
+}
+
+/// Builds the Platform image of `major`, the official image with pgBackRest
+/// and the CA certificates, unless its current build is on the Host.
+async fn platform_image<S: StateStore>(state: &AppState<S>, major: u16) -> Result<String, Error> {
     step(
         state,
-        "image",
+        "platform-image",
         "Building the PostgreSQL image with pgBackRest",
-        "The custom image is ready on the Host.",
+        "The PostgreSQL image is ready on the Host.",
         async {
-            let name = format!("postgres-{major}-backups");
+            let name = platform_image_name(major);
             Box::pin(crate::custom_images::ensure_platform_image(
                 state,
                 &name,
@@ -764,6 +781,44 @@ async fn image<S: StateStore>(
         },
     )
     .await
+}
+
+/// The image a server runs: the current build of the custom image it was
+/// created from, or the Platform image of its major version.
+pub(super) async fn current_image<S: StateStore>(
+    state: &AppState<S>,
+    definition: &super::Database,
+) -> Result<String, Error> {
+    if definition.custom_image.is_some() {
+        return super::server_image(state, definition).await;
+    }
+    platform_image(state, definition.major).await
+}
+
+/// Whether a newer build of the server's image exists than the one its
+/// container runs. Nothing is built to answer.
+pub(super) async fn image_outdated<S: StateStore>(
+    state: &AppState<S>,
+    definition: &super::Database,
+    running: &str,
+) -> bool {
+    let current = if definition.custom_image.is_some() {
+        super::server_image(state, definition).await.ok()
+    } else {
+        let major = definition.major;
+        match crate::custom_images::platform_image_tag(
+            state,
+            &platform_image_name(major),
+            &dockerfile(major),
+        )
+        .await
+        {
+            Ok(Some(tag)) => Some(tag),
+            Ok(None) => return true,
+            Err(_) => None,
+        }
+    };
+    current.is_some_and(|current| current != running)
 }
 
 /// Saves `compose` as the server's definition and brings the container to it.
@@ -999,8 +1054,8 @@ pub(super) async fn enable<S: StateStore>(state: &AppState<S>, id: &str) -> Resu
     Box::pin(back_up(state, id, Kind::Full)).await
 }
 
-/// The Task that turns backups off: archiving stops and the container goes
-/// back to the official image. The repository stays in the bucket.
+/// The Task that turns backups off: archiving stops and the container stops
+/// reading the backup configuration. The repository stays in the bucket.
 pub(super) async fn disable<S: StateStore>(state: &AppState<S>, id: &str) -> Result<(), Error> {
     let store = &state.store;
     let result = async {
@@ -1023,12 +1078,11 @@ pub(super) async fn disable<S: StateStore>(state: &AppState<S>, id: &str) -> Res
         step(
             state,
             "container",
-            "Recreating PostgreSQL with the official image",
-            "The container runs the official image. The repository stays in the bucket.",
+            "Recreating PostgreSQL without backups",
+            "The container no longer reads the backup configuration. The repository stays in the bucket.",
             async {
-                let image = super::server_image(state, &definition).await?;
-                let compose = template_with(definition.major, &image, None)?;
-                apply_compose(state, id, compose, &image).await?;
+                let compose = template_with(definition.major, &app.image, None)?;
+                apply_compose(state, id, compose, &app.image).await?;
                 let _ = std::fs::remove_dir_all(storage::conf_dir(id));
                 Ok(())
             },
@@ -1447,7 +1501,7 @@ pub(super) async fn restore<S: StateStore>(
         state,
         "detach",
         "Detaching the new server from the repository",
-        "The new server runs the official image. Its backups are off.",
+        "The new server no longer reads the repository. Its backups are off.",
         async {
             for setting in ARCHIVE_SETTINGS.into_iter().chain(["restore_command"]) {
                 sql(
@@ -1459,8 +1513,7 @@ pub(super) async fn restore<S: StateStore>(
                 )
                 .await?;
             }
-            let image = super::server_image(state, &definition).await?;
-            apply_compose(state, id, template_with(major, &image, None)?, &image).await?;
+            apply_compose(state, id, template_with(major, &tag, None)?, &tag).await?;
             let _ = std::fs::remove_dir_all(&dir);
             Ok(())
         },

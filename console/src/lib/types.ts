@@ -226,6 +226,8 @@ export type DatabaseDetail = {
   volume_bytes?: number | null;
   readiness: string;
   connections: DatabaseConnection[];
+  /** A newer build of the server's image exists; Recreate moves the server to it. */
+  image_outdated?: boolean;
 };
 
 /** A workload `/health` names because it should be up and is not. */

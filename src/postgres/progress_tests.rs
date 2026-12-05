@@ -91,6 +91,11 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
         ..Default::default()
     });
     let state = fixture(docker.clone()).await;
+    let outdated = || async {
+        let (definition, app) = database(&state.store, "provider").await.unwrap();
+        backups::image_outdated(&state, &definition, &app.image).await
+    };
+    assert!(outdated().await);
     let created = operation(
         &state,
         Operation::Provision {
@@ -100,18 +105,26 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
     )
     .await;
     assert_eq!(created.status, "completed", "{:?}", created.error);
+    assert!(!outdated().await);
     assert_eq!(
         stages(&created),
         [
+            ("platform-image", "completed"),
+            ("custom-image", "completed"),
             ("image", "completed"),
             ("container", "completed"),
             ("ready", "completed")
         ]
     );
-    assert_eq!(
-        docker.inner.pulled.lock().unwrap().as_slice(),
-        ["postgres:17-bookworm"]
-    );
+    let image = state
+        .store
+        .get_application("provider")
+        .await
+        .unwrap()
+        .unwrap()
+        .image;
+    assert!(image.starts_with("sf-img-"), "{image}");
+    assert_eq!(docker.inner.pulled.lock().unwrap().as_slice(), [image]);
     assert!(
         created
             .progress
@@ -132,7 +145,15 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
     )
     .await;
     assert_eq!(recreated.status, "completed");
-    assert_eq!(stages(&recreated), stages(&created));
+    assert_eq!(
+        stages(&recreated),
+        [
+            ("platform-image", "completed"),
+            ("image", "completed"),
+            ("container", "completed"),
+            ("ready", "completed")
+        ]
+    );
     assert_eq!(docker.inner.recreated.lock().unwrap().len(), 1);
 
     for (action, work, expected) in [
@@ -185,11 +206,20 @@ async fn failures_end_at_the_actual_stage_without_recording_docker_credentials()
     for (docker, expected) in [
         (
             FakeDocker::failing_pull("rendered password admin-fixture-private"),
-            vec![("image", "failed")],
+            vec![
+                ("platform-image", "completed"),
+                ("custom-image", "completed"),
+                ("image", "failed"),
+            ],
         ),
         (
             FakeDocker::failing_compose("rendered postgresql://role:private-fixture@provider/db"),
-            vec![("image", "completed"), ("container", "failed")],
+            vec![
+                ("platform-image", "completed"),
+                ("custom-image", "completed"),
+                ("image", "completed"),
+                ("container", "failed"),
+            ],
         ),
     ] {
         let docker = Arc::new(test_runtime::PausedRemoval {
@@ -255,7 +285,7 @@ async fn a_failed_image_stage_names_its_cause_without_docker_output() {
         ),
         (
             FakeDocker::failing_pull("rendered password admin-fixture-private"),
-            "Docker could not pull postgres:17-bookworm. Run 'docker pull postgres:17-bookworm' on the Host to see why, then retry",
+            "Docker could not pull {image}. Run 'docker pull {image}' on the Host to see why, then retry",
         ),
     ] {
         let docker = Arc::new(test_runtime::PausedRemoval {
@@ -273,16 +303,86 @@ async fn a_failed_image_stage_names_its_cause_without_docker_output() {
         )
         .await;
         let stage = event.progress.as_ref().unwrap().stages.last().unwrap();
-        assert_eq!(stage.error.as_ref().unwrap().error, expected);
         let app = state
             .store
             .get_application("provider")
             .await
             .unwrap()
             .unwrap();
+        let image = crate::custom_images::platform_image_tag(
+            &state,
+            "postgres-17-backups",
+            &backups::dockerfile(17),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let expected = expected.replace("{image}", &image);
+        assert_eq!(stage.error.as_ref().unwrap().error, expected);
         assert_eq!(app.last_error.unwrap().error, expected);
         private_output(&event);
     }
+}
+
+#[tokio::test]
+async fn an_update_that_fails_before_the_deploy_keeps_the_server_running_and_outdated() {
+    let docker = Arc::new(test_runtime::PausedRemoval {
+        inner: FakeDocker::failing_pull("pull refused"),
+        postgres_ready: true,
+        ..Default::default()
+    });
+    let state = fixture(docker).await;
+    state
+        .store
+        .set_application_outcome("provider", "running", None)
+        .await
+        .unwrap();
+    let event = operation(
+        &state,
+        Operation::Provision {
+            id: "provider".into(),
+            recreate: true,
+        },
+    )
+    .await;
+    assert_eq!(event.status, "failed");
+    let (definition, app) = database(&state.store, "provider").await.unwrap();
+    assert_eq!(app.status, "running");
+    assert!(app.last_error.is_none());
+    assert!(backups::image_outdated(&state, &definition, &app.image).await);
+}
+
+#[tokio::test]
+async fn an_update_whose_deploy_fails_keeps_the_old_image_stored() {
+    let docker = Arc::new(test_runtime::PausedRemoval {
+        inner: FakeDocker {
+            compose_failure: Some("port is already allocated".into()),
+            ..Default::default()
+        },
+        postgres_ready: true,
+        ..Default::default()
+    });
+    let state = fixture(docker).await;
+    let before = state
+        .store
+        .get_application("provider")
+        .await
+        .unwrap()
+        .unwrap();
+    let event = operation(
+        &state,
+        Operation::Provision {
+            id: "provider".into(),
+            recreate: true,
+        },
+    )
+    .await;
+    assert_eq!(event.status, "failed");
+    let (definition, app) = database(&state.store, "provider").await.unwrap();
+    assert_eq!(app.status, "failed");
+    assert_eq!(app.image, before.image);
+    assert_eq!(app.compose, before.compose);
+    assert!(backups::image_outdated(&state, &definition, &app.image).await);
 }
 
 #[tokio::test]
@@ -687,6 +787,7 @@ async fn readiness_and_sql_failures_report_their_stage_without_sql_output() {
     assert_eq!(
         stages(&failed),
         [
+            ("platform-image", "completed"),
             ("image", "completed"),
             ("container", "completed"),
             ("ready", "failed")

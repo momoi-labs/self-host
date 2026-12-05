@@ -51,17 +51,18 @@ export const customImageTemplates: CustomImageTemplate[] = [{
   dependencies: [],
   setup: [],
   buildChecks: [],
-  dockerfile: `FROM postgres:18-bookworm
+  dockerfile: `FROM postgres:19-bookworm
 
-# pgBackRest is what backs a managed PostgreSQL server up. Keep it.
+# pgBackRest is what backs a managed PostgreSQL server up, and it needs the
+# CA certificates to reach the backup storage over HTTPS. Keep both.
 RUN apt-get update \\
- && apt-get install -y --no-install-recommends pgbackrest \\
+ && apt-get install -y --no-install-recommends pgbackrest ca-certificates \\
  && rm -rf /var/lib/apt/lists/*
 
 # Install extensions here. Keep the version in the package name equal to
 # the version in FROM. For example:
 # RUN apt-get update \\
-#  && apt-get install -y --no-install-recommends postgresql-18-pgvector \\
+#  && apt-get install -y --no-install-recommends postgresql-19-pgvector \\
 #  && rm -rf /var/lib/apt/lists/*
 `,
 }];

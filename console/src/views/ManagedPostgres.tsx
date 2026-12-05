@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useToast } from "../components/Toasts.js";
 import { useQuery } from "@tanstack/react-query";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, Button, Card, Checkbox, FormField, Label, Lifecycle, PageHeader, PageHeaderTitle, StatusBadge, Tabs, TabsContent, TabsList, TabsTrigger } from "@momoi-labs/kiso-react";
+import { Alert, AlertContent, AlertDescription, AlertTitle, AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, Button, Card, Checkbox, FormField, Label, Lifecycle, PageHeader, PageHeaderTitle, StatusBadge, Tabs, TabsContent, TabsList, TabsTrigger } from "@momoi-labs/kiso-react";
 
 import { api, asReport, failureOf } from "../lib/api.js";
 import { databaseImportsQuery, databaseQuery } from "../lib/queries.js";
@@ -12,6 +12,7 @@ import { Glance } from "../components/Glance.js";
 import { seriesFor } from "../lib/useMetrics.js";
 import { useEvents } from "../lib/useEvents.js";
 import { Failure } from "../components/Failure.js";
+import { Icon } from "../components/Icon.js";
 import { AppLogPane } from "../components/LogPane.js";
 
 import { DatabaseBackups } from "../components/DatabaseBackups.js";
@@ -45,7 +46,7 @@ export function ManagedPostgres({ app, apps, metrics, reload, onRemoved, onOpenA
   const taskBusy = Boolean(taskId && !acceptedTask) || currentTask?.status === "pending" || currentTask?.status === "running";
   const phase = currentTask?.progress?.stages.find((stage) => stage.status === "running")?.label ?? (currentTask !== acceptedTask ? "Applying variable" : operationLabel);
 
-  useEffect(() => { if (!taskId || !currentTask || taskBusy || handledTasks.current.has(currentTask.id)) return; handledTasks.current.add(currentTask.id); void reload().then((next) => { if (!next.some((candidate) => candidate.id === app.id)) onRemoved(); }); }, [currentTask, taskId, taskBusy, app.id, reload, onRemoved]);
+  useEffect(() => { if (!taskId || !currentTask || taskBusy || handledTasks.current.has(currentTask.id)) return; handledTasks.current.add(currentTask.id); void load(); void reload().then((next) => { if (!next.some((candidate) => candidate.id === app.id)) onRemoved(); }); }, [currentTask, taskId, taskBusy, app.id, load, reload, onRemoved]);
 
   async function operation(path: string, method: string, body?: object | File): Promise<string | false> {
     if (busy || taskBusy) return false;
@@ -78,6 +79,14 @@ export function ManagedPostgres({ app, apps, metrics, reload, onRemoved, onOpenA
     </div>
     {failure ? <Failure failure={failure} /> : null}
     {loadFailure ? <Failure failure={loadFailure} /> : null}
+    {database?.image_outdated && !taskBusy && app.status === "running" ? <Alert variant="info">
+      <Icon name="info" size="md" />
+      <AlertContent>
+        <AlertTitle>A newer PostgreSQL image is available</AlertTitle>
+        <AlertDescription>Update recreates the server on the new image. Its data stays in the volume.</AlertDescription>
+      </AlertContent>
+      <div className="alert-actions"><Button size="sm" disabled={busy} onClick={() => void operation(`/databases/${app.id}/redeploy`, "POST")}>Update</Button></div>
+    </Alert> : null}
     {app.last_error ? <Failure failure={app.last_error} incident={app.status === "running" ? "Last operation failed" : "Database is down"} blocking={app.status !== "running"} /> : null}
     <Card className="detail-tabs"><Tabs sections data-shadow-style="none" value={tab} onValueChange={setTab}>
       <TabsList aria-label="Database details"><TabsTrigger value="summary">Summary</TabsTrigger><TabsTrigger value="connections">Connections</TabsTrigger><TabsTrigger value="imports">Imports</TabsTrigger><TabsTrigger value="backups">Backups</TabsTrigger><TabsTrigger value="last-operation">Last operation</TabsTrigger><TabsTrigger value="logs">Logs</TabsTrigger></TabsList>
