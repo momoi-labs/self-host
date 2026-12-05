@@ -67,7 +67,7 @@ export function Shell({
 }) {
   const [theme, setTheme] = useTheme();
 
-  const versionLabel = version ? <span className="muted mono">v{version}</span> : null;
+  const versionLabel = version ? <span className="muted mono">{version}</span> : null;
 
   return (
     <ConsoleShell

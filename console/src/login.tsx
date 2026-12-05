@@ -259,7 +259,7 @@ function Login() {
           </details>
           <div className="auth-preferences">
             <ThemeSelector theme={theme} onChange={setTheme} />
-            <span className="t-metadata muted mono">v{import.meta.env.SELF_HOST_VERSION}</span>
+            <span className="t-metadata muted mono">{import.meta.env.SELF_HOST_BUILD}</span>
           </div>
         </div>
       </section>
