@@ -62,6 +62,11 @@ cannot be removed. A Variable owned by a connection cannot be edited through
 the generic Variable API. A disconnected database stays on the server and is
 offered again under **Existing database**.
 
+A failed connection keeps its Variable on the consumer. Connecting the same
+consumer again with that Variable is refused until you disconnect the failed
+connection. Disconnect is refused while the consumer's container keeps
+restarting: stop the consumer first.
+
 ## Extensions and custom images
 
 A new server runs the Platform image `postgres-<major>-backups`: the official

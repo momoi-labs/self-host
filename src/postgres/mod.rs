@@ -2127,6 +2127,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_waits_for_a_restarting_consumer_to_stop() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let docker = FakeDocker::new();
+        let restarting = docker.restarting.clone();
+        let (router, state) = fixture_with_docker(Arc::new(docker)).await;
+        let consumer = state
+            .store
+            .get_application("consumer")
+            .await
+            .unwrap()
+            .unwrap();
+        restarting.lock().unwrap().extend(
+            crate::apps::containers_of(&consumer)
+                .into_iter()
+                .map(|(_, c)| c),
+        );
+        CONNECTIONS
+            .upsert(&state.store, &reference("failed"))
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method("DELETE")
+            .uri("/databases/provider/connections/reference")
+            .header("authorization", "Bearer fixture-key")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Stop consumer, then disconnect again"));
+        let kept = CONNECTIONS
+            .get(&state.store, "reference")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status, "failed");
+    }
+
+    #[tokio::test]
+    async fn connect_names_the_failed_connection_that_holds_the_variable() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let (router, state) = fixture().await;
+        CONNECTIONS
+            .upsert(&state.store, &reference("failed"))
+            .await
+            .unwrap();
+        state
+            .store
+            .set_application_outcome("provider", "running", None)
+            .await
+            .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/databases/provider/connections")
+            .header("authorization", "Bearer fixture-key")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"consumer_application_id":"consumer","variable":"DATABASE_URL"}"#,
+            ))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body)
+                .contains("A failed connection to provider holds DATABASE_URL. Disconnect it, then connect again"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    #[tokio::test]
     async fn a_restored_shared_database_keeps_its_owner_as_a_platform_role() {
         let store = FakeStateStore::new();
         STANDALONE
