@@ -935,3 +935,187 @@ async fn the_status_tells_the_console_where_passkeys_work() {
     assert_eq!(body["root_key_retired"], false);
     assert_eq!(body["console_url"], "https://console.home.lan/console");
 }
+
+#[tokio::test]
+async fn no_console_disables_console_and_account_routes_while_keeping_api() {
+    let store = FakeStateStore::new();
+    store.store_state("api_key", ROOT).await.unwrap();
+    store.store_state("dns_suffix", "home.lan").await.unwrap();
+    store
+        .store_state(account::RECOVERY_SECRET_STATE, RECOVERY)
+        .await
+        .unwrap();
+    let app = crate::build_app_with_console(
+        store,
+        Arc::new(FakeDocker::new()),
+        Arc::new(FakeRoutes::new()),
+        Metrics::new(),
+        crate::ConsoleConfig {
+            mode: crate::ConsoleMode::Disabled,
+            origin: None,
+        },
+    );
+
+    for (method, path) in [
+        ("GET", "/"),
+        ("GET", "/console"),
+        ("GET", "/console/"),
+        ("GET", "/console/favicon.svg"),
+        ("GET", "/account/status"),
+        ("POST", "/account/login/start"),
+        ("POST", "/account/recover"),
+    ] {
+        // Without a key, nothing public is served on console or account paths.
+        let (unauth, _, _) = send(&app, method, path, Call::console(), Value::Null).await;
+        assert_eq!(unauth, StatusCode::UNAUTHORIZED, "unauth {method} {path}");
+        // Even with a valid API key, those routes do not exist.
+        let (auth, _, _) = send(&app, method, path, Call::bearer(ROOT), Value::Null).await;
+        assert_eq!(auth, StatusCode::NOT_FOUND, "auth {method} {path}");
+    }
+
+    let (status, _, body) = send(&app, "GET", "/health", Call::bearer(ROOT), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+
+    let (status, _, _) = send(&app, "GET", "/apps", Call::bearer(ROOT), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn tailnet_console_binds_passkeys_and_recovery_to_the_tailnet_origin() {
+    let store = FakeStateStore::new();
+    store.store_state("api_key", ROOT).await.unwrap();
+    store.store_state("dns_suffix", "home.lan").await.unwrap();
+    store
+        .store_state(account::RECOVERY_SECRET_STATE, RECOVERY)
+        .await
+        .unwrap();
+    let tailnet_host = "cloud-server.tail1.ts.net";
+    let tailnet_origin = "https://cloud-server.tail1.ts.net";
+    let app = crate::build_app_with_console(
+        store,
+        Arc::new(FakeDocker::new()),
+        Arc::new(FakeRoutes::new()),
+        Metrics::new(),
+        crate::ConsoleConfig {
+            mode: crate::ConsoleMode::TailnetOnly,
+            origin: account::canonical_for_host(tailnet_host, 443),
+        },
+    );
+
+    let (status, _, body) =
+        send(&app, "GET", "/account/status", Call::console(), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["canonical"], false);
+    assert_eq!(body["console_url"], format!("{tailnet_origin}/console"));
+
+    let tailnet_call = || Call {
+        host: Some(tailnet_host),
+        origin: Some(tailnet_origin),
+        ..Default::default()
+    };
+    let (status, _, body) = send(&app, "GET", "/account/status", tailnet_call(), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["canonical"], true);
+    assert_eq!(body["console_url"], format!("{tailnet_origin}/console"));
+
+    // Setup on the old public console hostname is refused.
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        "/account/setup/start",
+        Call {
+            bearer: Some(ROOT),
+            ..Call::console()
+        },
+        json!({"name": "phone"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Registration and login succeed on the tailnet origin with a real passkey.
+    let mut passkey = SoftPasskey::new(true);
+    let (status, _, started) = send(
+        &app,
+        "POST",
+        "/account/setup/start",
+        Call {
+            bearer: Some(ROOT),
+            ..tailnet_call()
+        },
+        json!({"name": "phone"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let options: CreationChallengeResponse =
+        serde_json::from_value(started["options"].clone()).unwrap();
+    let credential = passkey
+        .do_registration(Url::parse(tailnet_origin).unwrap(), options)
+        .unwrap();
+    let (status, _, finished) = send(
+        &app,
+        "POST",
+        "/account/setup/finish",
+        Call {
+            bearer: Some(ROOT),
+            ..tailnet_call()
+        },
+        json!({"registration": started["registration"], "credential": credential}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{finished}");
+
+    let (status, _, started) = send(
+        &app,
+        "POST",
+        "/account/login/start",
+        tailnet_call(),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let options: RequestChallengeResponse =
+        serde_json::from_value(started["options"].clone()).unwrap();
+    let assertion = passkey
+        .do_authentication(Url::parse(tailnet_origin).unwrap(), options)
+        .unwrap();
+    let (status, headers, _) = send(
+        &app,
+        "POST",
+        "/account/login/finish",
+        tailnet_call(),
+        json!({"login": started["login"], "credential": assertion}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = session_cookie(&headers);
+
+    let (status, _, _) = send(
+        &app,
+        "GET",
+        "/apps",
+        Call {
+            cookie: Some(&cookie),
+            ..tailnet_call()
+        },
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Recovery over loopback reports the tailnet console URL.
+    let (status, _, recovery) = send(
+        &app,
+        "POST",
+        "/account/recover",
+        Call {
+            recovery: Some(RECOVERY),
+            peer: Some("127.0.0.1:40000"),
+            ..Default::default()
+        },
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{recovery}");
+    assert_eq!(recovery["console_url"], format!("{tailnet_origin}/console"));
+}

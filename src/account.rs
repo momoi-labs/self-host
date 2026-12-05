@@ -138,7 +138,7 @@ impl Ceremonies {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canonical {
     pub host: String,
     pub origin: Url,
@@ -166,8 +166,11 @@ impl Canonical {
     }
 }
 
-pub fn canonical_for(dns_suffix: &str, https_port: u16) -> Option<Canonical> {
-    let host = format!("console.{dns_suffix}");
+pub fn canonical_for_host(host: &str, https_port: u16) -> Option<Canonical> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
     let origin = if https_port == 443 {
         format!("https://{host}")
     } else {
@@ -178,6 +181,10 @@ pub fn canonical_for(dns_suffix: &str, https_port: u16) -> Option<Canonical> {
         rp_id: host.clone(),
         host,
     })
+}
+
+pub fn canonical_for(dns_suffix: &str, https_port: u16) -> Option<Canonical> {
+    canonical_for_host(&format!("console.{dns_suffix}"), https_port)
 }
 
 fn canonical_at(origin: &str) -> Option<Canonical> {
@@ -202,6 +209,13 @@ pub async fn canonical<S: StateStore>(store: &S) -> Option<Canonical> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(443);
     canonical_for(&suffix, port)
+}
+
+pub(crate) async fn canonical_for_state<S: StateStore>(state: &AppState<S>) -> Option<Canonical> {
+    if let Some(origin) = &state.console_origin {
+        return Some(origin.clone());
+    }
+    canonical(&state.store).await
 }
 
 pub(crate) struct Refusal {
@@ -297,8 +311,8 @@ fn on_canonical(headers: &HeaderMap, uri: &Uri, canonical: &Canonical) -> Result
     Ok(())
 }
 
-async fn canonical_or_fail<S: StateStore>(store: &S) -> Result<Canonical, Refusal> {
-    canonical(store).await.ok_or_else(|| {
+async fn canonical_or_fail<S: StateStore>(state: &AppState<S>) -> Result<Canonical, Refusal> {
+    canonical_for_state(state).await.ok_or_else(|| {
         Refusal::new(
             StatusCode::PRECONDITION_FAILED,
             "The Platform has no DNS Suffix yet. Run 'self-host init' first.",
@@ -308,7 +322,7 @@ async fn canonical_or_fail<S: StateStore>(store: &S) -> Result<Canonical, Refusa
 
 fn void_message(account: &Account, canonical: &Canonical) -> String {
     format!(
-        "The passkeys were registered for {}, and the console is now {}. A DNS Suffix change voids every passkey: run 'self-host account recover' on the Host.",
+        "The passkeys were registered for {}, and the console is now {}. Changing the console address voids every passkey: run 'self-host account recover' on the Host.",
         account.rp_id, canonical.host
     )
 }
@@ -351,15 +365,15 @@ fn state_changing(method: &Method) -> bool {
 }
 
 pub(crate) async fn authenticate_session<S: StateStore>(
-    store: &S,
+    state: &AppState<S>,
     headers: &HeaderMap,
     method: &Method,
 ) -> Result<Option<Principal>, Refusal> {
     let Some(token) = cookie_token(headers) else {
         return Ok(None);
     };
-    check_origin(store, headers, state_changing(method)).await?;
-    match find_session(store, &token).await {
+    check_origin(state, headers, state_changing(method)).await?;
+    match find_session(&state.store, &token).await {
         Some(record) => Ok(Some(session_principal(&record))),
         None => Err(Refusal::new(
             StatusCode::UNAUTHORIZED,
@@ -369,11 +383,11 @@ pub(crate) async fn authenticate_session<S: StateStore>(
 }
 
 async fn check_origin<S: StateStore>(
-    store: &S,
+    state: &AppState<S>,
     headers: &HeaderMap,
     required: bool,
 ) -> Result<(), Refusal> {
-    let expected = canonical(store).await.map(|c| c.origin_text());
+    let expected = canonical_for_state(state).await.map(|c| c.origin_text());
     match (origin_of(headers), expected) {
         (Some(origin), Some(expected)) if origin == expected => Ok(()),
         (None, _) if !required => Ok(()),
@@ -384,14 +398,14 @@ async fn check_origin<S: StateStore>(
 }
 
 pub(crate) async fn upgrade_session<S: StateStore>(
-    store: &S,
+    state: &AppState<S>,
     headers: &HeaderMap,
 ) -> Result<bool, Refusal> {
     let Some(token) = cookie_token(headers) else {
         return Ok(false);
     };
-    check_origin(store, headers, true).await?;
-    Ok(find_session(store, &token).await.is_some())
+    check_origin(state, headers, true).await?;
+    Ok(find_session(&state.store, &token).await.is_some())
 }
 
 fn session_cookie(token: &str, max_age: i64) -> HeaderValue {
@@ -440,7 +454,7 @@ struct AccountResponse {
 }
 
 pub(crate) async fn get<S: StateStore>(State(state): State<AppState<S>>) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     let account = load(&state.store).await?;
     Ok(Json(AccountResponse {
         exists: account.is_some(),
@@ -536,7 +550,7 @@ pub(crate) async fn status<S: StateStore>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     let account = load(&state.store).await?;
     Ok(Json(StatusResponse {
         exists: account.is_some(),
@@ -751,7 +765,7 @@ pub(crate) async fn setup_start<S: StateStore>(
     uri: Uri,
     Json(body): Json<NameRequest>,
 ) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     on_canonical(&headers, &uri, &canonical)?;
     let authority = setup_authority(&state, &headers).await?;
     let name = passkey_name(&body.name)?;
@@ -764,7 +778,7 @@ pub(crate) async fn setup_finish<S: StateStore>(
     uri: Uri,
     Json(body): Json<RegistrationFinish>,
 ) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     on_canonical(&headers, &uri, &canonical)?;
     let authority = setup_authority(&state, &headers).await?;
     finish_registration(&state, &canonical, authority, body).await
@@ -854,7 +868,7 @@ pub(crate) async fn login_start<S: StateStore>(
     headers: HeaderMap,
     uri: Uri,
 ) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     on_canonical(&headers, &uri, &canonical)?;
     let (options, challenge) = start_assertion(&state.store, &canonical).await?;
     let id = random_hex();
@@ -875,7 +889,7 @@ pub(crate) async fn login_finish<S: StateStore>(
     uri: Uri,
     Json(body): Json<LoginFinish>,
 ) -> Answer {
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     on_canonical(&headers, &uri, &canonical)?;
     let login = state
         .account
@@ -930,7 +944,7 @@ pub(crate) async fn logout<S: StateStore>(
     State(state): State<AppState<S>>,
     headers: HeaderMap,
 ) -> Answer {
-    check_origin(&state.store, &headers, true).await?;
+    check_origin(&state, &headers, true).await?;
     if let Some(token) = cookie_token(&headers) {
         SESSIONS
             .remove(&state.store, &digest(&token))
@@ -962,7 +976,7 @@ struct StepUpStarted {
 
 async fn begin_step_up<S: StateStore>(state: &AppState<S>, fingerprint: String) -> Answer {
     let session = session_of(crate::audit::principal().as_ref())?;
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(state).await?;
     let (options, challenge) = start_assertion(&state.store, &canonical).await?;
     let id = random_hex();
     state.account.pending().step_ups.insert(
@@ -1003,7 +1017,7 @@ pub(crate) async fn confirm_step_up<S: StateStore>(
                 "This passkey confirmation expired or was already used. Confirm again.",
             )
         })?;
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(state).await?;
     if step_up.session != session.id || step_up.rp_id != canonical.rp_id {
         return Err(Refusal::forbidden(
             "This passkey confirmation belongs to another session.",
@@ -1077,7 +1091,7 @@ pub(crate) async fn add_passkey_start<S: StateStore>(
         &fingerprint("add_passkey", &name),
     )
     .await?;
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     start_registration(&state, &canonical, Authority::Session(session.id), name).await
 }
 
@@ -1086,7 +1100,7 @@ pub(crate) async fn add_passkey_finish<S: StateStore>(
     Json(body): Json<RegistrationFinish>,
 ) -> Answer {
     let session = session_of(crate::audit::principal().as_ref())?;
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     finish_registration(&state, &canonical, Authority::Session(session.id), body).await
 }
 
@@ -1164,7 +1178,7 @@ pub(crate) async fn recover<S: StateStore>(
             "Recovery needs the secret in the Platform state. Run 'self-host account recover' on the Host as the account the Platform runs under.",
         ));
     }
-    let canonical = canonical_or_fail(&state.store).await?;
+    let canonical = canonical_or_fail(&state).await?;
     let key = format!("{SETUP_KEY_PREFIX}{}", random_hex());
     state.account.pending().setup_key = Some((digest(&key), Instant::now() + SETUP_KEY_TTL));
     Ok(Json(SetupKey {

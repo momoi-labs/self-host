@@ -342,6 +342,30 @@ It checks the key against the Platform and saves it in the CLI config.
 such as `https://host.example.ts.net:8443`. Passkeys then belong to that name.
 Use it only when `console.<your-dns-suffix>` cannot reach the Host.
 
+### Restrict or disable the console
+
+By default the daemon serves the console on `console.<your-dns-suffix>` (and
+the legacy `admin.` alias). For a Host that publishes Applications on the
+internet, two mutually exclusive flags on `self-host serve` control console
+exposure without affecting Applications on ports 80 and 443:
+
+- **`self-host serve --tailnet-console`** serves the console only on the Host's
+  Tailscale name (`https://<host>.<tailnet>.ts.net/console`). It disables
+  `console.<your-dns-suffix>`, `admin.<your-dns-suffix>` and the HTTP `/setup`
+  page on the proxy, refuses requests to the tailnet name from peers outside
+  the tailnet, and automatically binds passkeys to the tailnet origin. It
+  requires Tailscale with MagicDNS and HTTPS certificates enabled (plus
+  `sudo tailscale set --operator=$USER` once) and stops startup if the tailnet
+  certificate cannot be obtained. Switching an existing Host to
+  `--tailnet-console` changes the console address, so run
+  `self-host account recover` once on the Host to register a passkey on the
+  tailnet name.
+- **`self-host serve --no-console`** disables the web console completely:
+  console pages, browser passkey login, `console.<your-dns-suffix>`,
+  `admin.<your-dns-suffix>` and HTTP `/setup` are not served. Published
+  Applications, the loopback Operator API on port 3721 and tailnet agent access
+  keep working.
+
 ### Recover the account
 
 If every passkey is lost, or the DNS Suffix changed, run this on the Host while
