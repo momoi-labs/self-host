@@ -1,5 +1,46 @@
 # self-host
 
+## 0.27.0
+
+### Minor Changes
+
+- fb56b34: MCP adds a `disconnect_database` tool. An agent with database write access
+  can disconnect an Application from a PostgreSQL server, the same as
+  **Disconnect** in the console.
+
+### Patch Changes
+
+- aa2c76c: The CLI no longer says "Database not found" when the API key is invalid. A
+  401 answer now says to run `self-host account use-key` with a current key,
+  and an answer that is not JSON names the status and content type and asks
+  you to check `api_base_url`.
+- 75f09ca: On a phone, the database Connections table hides the Database and Variable
+  columns, so the Actions menu fits on screen. **View** still shows both.
+- 675e739: After you remove a database, the console goes back to the Databases list.
+  Before, the page stayed on "Failed" with "Application is down" until you left
+  it by hand.
+- f3233c8: The Remove database dialog shows the name to type in a monospace font and
+  accepts it in any letter case, with spaces around it ignored. Phones no
+  longer capitalize or autocorrect the field.
+- a584fd1: On a phone, the database Summary diagram no longer squeezes the server node
+  under its volume. The diagram keeps each node's width and scrolls inside
+  its own box.
+- d822900: The MCP `backup_settings` tool now declares `enabled` as a boolean and
+  `keep_days` as an integer, so an agent can turn backups on or off. Before,
+  the schema listed only `id`, and clients sent `enabled` as a string that the
+  API rejected.
+- b2810c5: A PostgreSQL server with consumers can back up again. Its only network was
+  the internal one shared with its consumers, so pgBackRest could not resolve
+  or reach the bucket and failed with error [049]. While backups are on, or
+  while they are turning on, the server also joins its own bridge network. No
+  other Application joins it, and the server still publishes no port. The
+  Summary tab says "Private, outbound for backups" when this applies.
+- ec7219f: Connecting a database to an Application that keeps restarting no longer
+  fails on "network sandbox not found". The Application gets the network the
+  next time it starts. A failed connection that still holds the Variable is
+  named in the error, with the step to clear it. Disconnect asks you to stop
+  a restarting consumer first, so the cleanup does not fail halfway.
+
 ## 0.26.0
 
 ### Minor Changes
