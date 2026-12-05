@@ -2207,6 +2207,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removal_accepts_the_name_with_other_case_and_spaces() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        let (router, _) = fixture().await;
+        for (typed, expected) in [
+            (" Provider ", StatusCode::ACCEPTED),
+            ("provder", StatusCode::BAD_REQUEST),
+        ] {
+            let request = Request::builder()
+                .method("DELETE")
+                .uri("/databases/provider")
+                .header("authorization", "Bearer fixture-key")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"confirm_name": typed, "delete_data": false}).to_string(),
+                ))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{typed:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_restored_shared_database_keeps_its_owner_as_a_platform_role() {
         let store = FakeStateStore::new();
         STANDALONE

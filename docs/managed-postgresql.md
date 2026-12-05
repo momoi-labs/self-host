@@ -109,8 +109,9 @@ PostgreSQL 18 and 19 mount it at `/var/lib/postgresql`, with the cluster under
 [official image's storage layout](https://hub.docker.com/_/postgres#pgdata).
 Existing 16 and 17 volumes keep their original layout and major version.
 
-Remove database requires typing its Application name and disconnecting every
-consumer. By default the Platform removes the container and retains the volume.
+Remove database requires typing its Application name, in any letter case,
+and disconnecting every consumer. By default the Platform removes the
+container and retains the volume.
 The dialog has a separate **Permanently delete the stored database data**
 checkbox. Only that explicit choice removes the volume. A retained volume is
 not adopted automatically by a new database Application.
