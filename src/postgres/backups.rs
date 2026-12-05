@@ -186,7 +186,7 @@ pub(crate) async fn set_window(
     Ok(window)
 }
 
-fn default_settings(id: &str) -> BackupSettings {
+pub(super) fn default_settings(id: &str) -> BackupSettings {
     BackupSettings {
         database_application_id: id.into(),
         enabled: false,

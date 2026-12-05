@@ -1296,6 +1296,7 @@ pub async fn project_for(
         })
         .unwrap_or_default();
     overrides.git_nonroot = record.git.is_some();
+    overrides.egress = crate::postgres::backup_egress(store, &record.id).await?;
     crate::connectivity::validate_definition(&record.network_policy, &definition)
         .map_err(DeployError::Connectivity)?;
     overrides.network_plan = Some(crate::connectivity::plan(

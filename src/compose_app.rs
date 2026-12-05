@@ -269,6 +269,7 @@ pub struct RenderOverrides {
     /// rendered `hostname` value.
     pub service_hostnames: IndexMap<String, String>,
     pub network_plan: Option<crate::connectivity::NetworkPlan>,
+    pub egress: bool,
     /// Git Application processes cannot regain root through setuid binaries.
     pub git_nonroot: bool,
 }
@@ -278,6 +279,7 @@ impl RenderOverrides {
         Self {
             service_hostnames: [(service.into(), hostname.into())].into_iter().collect(),
             network_plan: None,
+            egress: false,
             git_nonroot: false,
         }
     }
@@ -515,9 +517,9 @@ impl ComposeDefinition {
                 Some(plan) if plan.provider => {
                     let mut attachments = vec![plan.primary_network.clone().into()];
                     // Docker does not publish ports on an internal-only network.
-                    // The dormant native adapter adds this unshared bridge for
-                    // loopback access; ordinary providers stay internal-only.
-                    if published.is_some() {
+                    // The dormant native adapter and backups add this unshared
+                    // bridge; other providers stay internal-only.
+                    if published.is_some() || overrides.egress {
                         attachments.push("default".into());
                     }
                     attachments
@@ -624,7 +626,7 @@ impl ComposeDefinition {
         if overrides
             .network_plan
             .as_ref()
-            .is_none_or(|plan| !plan.provider || published.is_some())
+            .is_none_or(|plan| !plan.provider || published.is_some() || overrides.egress)
         {
             networks.insert("default".into(), Value::Mapping(Mapping::new()));
         }
@@ -1621,6 +1623,50 @@ services:
                 .contains("container_name: sf-app-k3n8qz4v2x1p-hermes")
         );
         assert!(!project.yaml.contains("container_name: hermes\n"));
+    }
+
+    #[test]
+    fn a_private_provider_joins_its_own_bridge_only_with_egress() {
+        let def =
+            ComposeDefinition::parse("services:\n  database:\n    image: postgres:19\n").unwrap();
+        let plan = crate::connectivity::NetworkPlan {
+            shared: false,
+            provider: true,
+            primary_network: "sf-private-db".into(),
+            additional_networks: Vec::new(),
+            internal_networks: vec!["sf-private-db".into()],
+        };
+        for egress in [false, true] {
+            let overrides = RenderOverrides {
+                network_plan: Some(plan.clone()),
+                egress,
+                ..RenderOverrides::default()
+            };
+            let project = def.render_with_overrides(
+                "sf-app-db",
+                Path::new("/cfg/apps/db"),
+                &[],
+                &[],
+                VariableDelivery::Referenced,
+                None,
+                &overrides,
+            );
+            let doc: Value = serde_yaml::from_str(&project.yaml).unwrap();
+            let attached: Vec<_> = doc["services"]["database"]["networks"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap())
+                .collect();
+            let expected: &[&str] = if egress {
+                &["sf-private-db", "default"]
+            } else {
+                &["sf-private-db"]
+            };
+            assert_eq!(attached, expected);
+            assert_eq!(doc["networks"].get("default").is_some(), egress);
+            assert!(doc["services"]["database"].get("ports").is_none());
+        }
     }
 
     #[test]
