@@ -131,6 +131,11 @@ Leave the input as `snapshot` to replace the moving snapshot prerelease from
 the selected branch. It includes tarballs, Arch, Debian, RPM packages, and checksums, but
 does not update package registries or become GitHub's latest stable release.
 
+Set **targets** to a comma-separated list, such as `x86_64-unknown-linux-gnu`,
+to build only those targets. A partial snapshot has only the tarballs and
+checksums, which is what `install.sh snapshot` downloads. Stable releases
+always build every target.
+
 ## Verification
 
 Run these checks before merging release changes:

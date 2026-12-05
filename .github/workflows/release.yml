@@ -8,6 +8,10 @@ on:
       tag:
         required: true
         type: string
+      targets:
+        required: false
+        default: all
+        type: string
     secrets:
       HOMEBREW_TAP_TOKEN:
         required: true
@@ -16,6 +20,11 @@ on:
       tag:
         description: Existing version tag to retry, or snapshot
         default: snapshot
+        required: true
+        type: string
+      targets:
+        description: Comma-separated Rust targets for a snapshot, or all
+        default: all
         required: true
         type: string
 
@@ -30,23 +39,50 @@ env:
   VERSION: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      partial: ${{ steps.plan.outputs.partial }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets || 'all' }}
+        run: |
+          all='[
+            {"os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+            {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
+            {"os": "macos-15-intel", "target": "x86_64-apple-darwin"},
+            {"os": "macos-latest", "target": "aarch64-apple-darwin"}
+          ]'
+          if [[ "$TARGETS" == all ]]; then
+            echo "matrix=$(jq -c '{include: .}' <<< "$all")" >> "$GITHUB_OUTPUT"
+            echo "partial=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$VERSION" != snapshot ]]; then
+            echo "Only a snapshot can build a subset of targets."
+            exit 1
+          fi
+          wanted=$(jq -cn --arg t "$TARGETS" '$t | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | unique')
+          selected=$(jq -c --argjson wanted "$wanted" '[.[] | select(.target | IN($wanted[]))]' <<< "$all")
+          if [[ $(jq length <<< "$selected") -ne $(jq length <<< "$wanted") ]]; then
+            echo "Unknown target in: $TARGETS"
+            exit 1
+          fi
+          echo "matrix=$(jq -c '{include: .}' <<< "$selected")" >> "$GITHUB_OUTPUT"
+          echo "partial=true" >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.target }})
+    needs: plan
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-latest
-            target: aarch64-apple-darwin
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
     steps:
@@ -104,7 +140,7 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -148,6 +184,7 @@ jobs:
           cache: false
 
       - uses: goreleaser/goreleaser-action@v6
+        if: needs.plan.outputs.partial != 'true'
         with:
           version: v2.20.2
           args: release --clean ${{ env.VERSION == 'snapshot' && '--snapshot' || '--release-notes=release-notes.md' }}
@@ -155,6 +192,17 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           SELF_HOST_PREBUILT_DIR: ${{ github.workspace }}/prebuilt
+
+      - name: Pack partial snapshot
+        if: needs.plan.outputs.partial == 'true'
+        run: |
+          mkdir dist
+          for dir in prebuilt/*/; do
+            target=$(basename "$dir")
+            tar czf "dist/self-host_snapshot_$target.tar.gz" LICENSE \
+              -C "$dir" self-host s6/bin s6/licenses s6/versions.txt
+          done
+          (cd dist && sha256sum -- *.tar.gz > checksums.txt)
 
       - name: Replace the moving snapshot
         if: env.VERSION == 'snapshot'
