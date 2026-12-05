@@ -206,6 +206,7 @@ pub trait DockerRuntime: Send + Sync {
         &self,
         _image: &str,
         _registry_config: Option<&Path>,
+        _secrets: &crate::redaction::Secrets,
     ) -> Result<String, DockerError> {
         Err(DockerError::Unavailable(
             "Git image pinning is unavailable in this runtime".into(),
@@ -351,19 +352,10 @@ impl DockerRuntime for CliDocker {
         &self,
         image: &str,
         registry_config: Option<&Path>,
+        secrets: &crate::redaction::Secrets,
     ) -> Result<String, DockerError> {
-        let mut secrets = crate::redaction::Secrets::default();
-        if let Some(directory) = registry_config.and_then(Path::parent) {
-            secrets.add_path(directory);
-        }
-        source_docker(
-            registry_config,
-            &["pull", "--quiet", image],
-            false,
-            &secrets,
-        )
-        .await?;
-        let info = source_image_info(registry_config, image, &secrets).await?;
+        source_docker(registry_config, &["pull", "--quiet", image], false, secrets).await?;
+        let info = source_image_info(registry_config, image, secrets).await?;
         source_image_id(&info)
     }
 
@@ -2169,6 +2161,7 @@ impl DockerRuntime for FakeDocker {
         &self,
         image: &str,
         _registry_config: Option<&Path>,
+        _secrets: &crate::redaction::Secrets,
     ) -> Result<String, DockerError> {
         self.pull_image(image).await?;
         Ok(fake_source_id(image))
@@ -2589,8 +2582,11 @@ where
         &self,
         image: &str,
         registry_config: Option<&Path>,
+        secrets: &crate::redaction::Secrets,
     ) -> Result<String, DockerError> {
-        (**self).pin_source_image(image, registry_config).await
+        (**self)
+            .pin_source_image(image, registry_config, secrets)
+            .await
     }
     async fn open_terminal(
         &self,

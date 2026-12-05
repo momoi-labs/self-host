@@ -381,6 +381,7 @@ async fn run<S: StateStore>(state: &AppState<S>, task: Task) {
         store: state.store.clone(),
         journal: state.audit.clone(),
         event: task.id.clone(),
+        subject: task.subject.id.clone(),
     });
     let scoped = audit::EVENT_ID.scope(
         Some(task.id.clone()),

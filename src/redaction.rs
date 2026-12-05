@@ -126,10 +126,13 @@ impl Secrets {
             .split('/')
             .next()
             .unwrap_or_default();
-        if let Some((userinfo, _)) = authority.rsplit_once('@')
-            && let Some((username, password)) = userinfo.split_once(':')
-        {
-            self.add_credential(username, password);
+        let Some((userinfo, _)) = authority.rsplit_once('@') else {
+            return;
+        };
+        match userinfo.split_once(':') {
+            Some((username, password)) => self.add_credential(username, password),
+            None if userinfo.len() >= ARGUMENT_FLOOR => self.add(userinfo),
+            None => {}
         }
     }
     pub fn add_secret(&mut self, value: &str) {
@@ -375,6 +378,8 @@ mod tests {
         let mut secrets = Secrets::default();
         secrets.add_credential("robot", "registry-pass");
         secrets.add_url_userinfo("https://git:repo-token@example.com/app.git");
+        secrets.add_url_userinfo("https://ghp-only-token@example.com/app.git");
+        secrets.add_url_userinfo("ssh://git@example.com/app.git");
         secrets.add_path(Path::new("/var/lib/self-host/source/work-1"));
         let auth = super::base64(b"robot:registry-pass");
         let output = redact(
@@ -383,6 +388,7 @@ mod tests {
                 format!("auth {auth}\n").as_bytes(),
                 b"clone https://git:repo-token@example.com/app.git\n",
                 b"fetch https://someone:other@example.com/x\n",
+                b"token ghp-only-token, COPY .git .git\n",
                 b"Authorization: Bearer abc.def\n",
                 b"authorization: basic Zm9vOmJhcg==\n",
                 b"load /var/lib/self-host/source/work-1/checkout/Dockerfile\n",
@@ -394,6 +400,7 @@ mod tests {
                 "auth [redacted]",
                 "clone https://[redacted]@example.com/app.git",
                 "fetch https://[redacted]@example.com/x",
+                "token [redacted], COPY .git .git",
                 "Authorization: Bearer [redacted]",
                 "authorization: basic [redacted]",
                 "load [redacted]/checkout/Dockerfile",
