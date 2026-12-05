@@ -2065,6 +2065,8 @@ pub struct FakeDocker {
     pub volumes_removed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Image references removed.
     pub removed_images: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub source_build_args:
+        std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
 }
 
 impl FakeDocker {
@@ -2091,6 +2093,7 @@ impl FakeDocker {
             volumes: Default::default(),
             volumes_removed: Default::default(),
             removed_images: Default::default(),
+            source_build_args: Default::default(),
         }
     }
 
@@ -2153,6 +2156,10 @@ impl FakeDocker {
 #[async_trait]
 impl DockerRuntime for FakeDocker {
     async fn build_source(&self, build: &SourceBuild) -> Result<String, DockerError> {
+        self.source_build_args
+            .lock()
+            .unwrap()
+            .push(build.build_args.clone());
         self.build_image(&build.context.to_string_lossy(), &build.tag)
             .await?;
         Ok(fake_source_id(&build.tag))

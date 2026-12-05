@@ -113,6 +113,10 @@ pub struct NativeFile {
 #[serde(deny_unknown_fields)]
 pub struct NativeSource {
     pub revision: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
     pub files: Vec<NativeFile>,
 }
 
@@ -280,6 +284,14 @@ impl BuildInput {
         {
             bail!("native source requires a full Git commit");
         }
+        for value in [&self.source.branch, &self.source.tag]
+            .into_iter()
+            .flatten()
+        {
+            if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                bail!("native source metadata is invalid");
+            }
+        }
         if self.source.files.len() > limits.max_files {
             bail!("native source has too many files");
         }
@@ -399,10 +411,17 @@ pub fn build() -> Result<()> {
                 &input.definition.recipe,
                 &directory,
                 &["/bin/sh", "-ec", command],
+                &input.source,
             )?;
         }
         if let Some(worker) = &input.definition.worker {
-            build_worker(&home, &input.definition.recipe, &directory, worker)?;
+            build_worker(
+                &home,
+                &input.definition.recipe,
+                &directory,
+                worker,
+                &input.source,
+            )?;
         }
         println!("Native Git candidate built from {}.", input.source.revision);
         Ok(())
@@ -413,11 +432,31 @@ pub fn build() -> Result<()> {
     result
 }
 
+fn apply_git_metadata_env(
+    command: &mut std::process::Command,
+    source: &NativeSource,
+    is_set: impl Fn(&str) -> bool,
+) {
+    let vars = [
+        ("SELF_HOST_GIT_COMMIT", Some(source.revision.as_str())),
+        ("SELF_HOST_GIT_BRANCH", source.branch.as_deref()),
+        ("SELF_HOST_GIT_TAG", source.tag.as_deref()),
+    ];
+    for (name, value) in vars {
+        if let Some(value) = value
+            && !is_set(name)
+        {
+            command.env(name, value);
+        }
+    }
+}
+
 fn run(
     home: &Path,
     recipe: &super::mise::NativeRecipe,
     directory: &Path,
     argv: &[&str],
+    source: &NativeSource,
 ) -> Result<()> {
     let argv = super::mise::command_at(
         home,
@@ -425,11 +464,15 @@ fn run(
         directory,
         argv.iter().map(|v| (*v).into()).collect(),
     );
-    let status = std::process::Command::new(&argv[0])
+    let mut command = std::process::Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .current_dir(directory)
-        .stdin(std::process::Stdio::null())
-        .status()?;
+        .stdin(std::process::Stdio::null());
+    apply_git_metadata_env(&mut command, source, |name| {
+        std::env::var_os(name).is_some()
+    });
+    let status = command.status()?;
     if !status.success() {
         bail!("native Git build command failed; inspect Application logs");
     }
@@ -441,6 +484,7 @@ fn build_worker(
     recipe: &super::mise::NativeRecipe,
     directory: &Path,
     worker: &WorkerDefinition,
+    source: &NativeSource,
 ) -> Result<()> {
     // Resolve Wrangler outside the repository's module-resolution paths.
     let binary = std::process::Command::new(home.join(".self-host/mise/bin/mise"))
@@ -466,7 +510,7 @@ fn build_worker(
         config.to_str().context("non-UTF8 config path")?,
         output.to_str().context("non-UTF8 output path")?,
     ];
-    run(home, recipe, directory, &argv)
+    run(home, recipe, directory, &argv, source)
 }
 
 /// Generate bindings as the app, then replace this process with workerd. Node
@@ -654,5 +698,119 @@ mod tests {
         assert!(relative("src/index.ts").is_ok());
         assert!(validate_release(&"a".repeat(32)).is_ok());
         assert!(validate_release("../../current").is_err());
+    }
+
+    #[test]
+    fn build_input_validates_git_metadata_fields() {
+        let base = |branch: Option<&str>, tag: Option<&str>| {
+            let wire = serde_json::json!({
+                "source": {
+                    "revision": "a".repeat(40),
+                    "branch": branch,
+                    "tag": tag,
+                    "files": []
+                },
+                "release": "b".repeat(32),
+                "definition": {"account": "", "command": ["true"]}
+            });
+            serde_json::from_value::<BuildInput>(wire).unwrap()
+        };
+        base(Some("main"), Some("v1.2.3")).validate().unwrap();
+        base(None, None).validate().unwrap();
+        let too_long = "x".repeat(257);
+        for bad in [
+            "",
+            "main\n",
+            "main\r",
+            "main\0",
+            "main\x1b",
+            too_long.as_str(),
+        ] {
+            assert!(base(Some(bad), None).validate().is_err(), "branch {bad:?}");
+            assert!(base(None, Some(bad)).validate().is_err(), "tag {bad:?}");
+        }
+    }
+
+    #[test]
+    fn native_git_build_injects_metadata_env_respects_overrides_and_avoids_redaction() {
+        let directory =
+            std::env::temp_dir().join(format!("native-git-meta-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = NativeSource {
+            revision: "a".repeat(40),
+            branch: Some("main".into()),
+            tag: Some("v1.2.3".into()),
+            files: Vec::new(),
+        };
+        let recipe = super::super::mise::NativeRecipe::default();
+        run(
+            &directory,
+            &recipe,
+            &directory,
+            &[
+                "/bin/sh",
+                "-ec",
+                "printf '%s|%s|%s' \"$SELF_HOST_GIT_COMMIT\" \"$SELF_HOST_GIT_BRANCH\" \"$SELF_HOST_GIT_TAG\" > injected.txt",
+            ],
+            &source,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("injected.txt")).unwrap(),
+            format!("{}|main|v1.2.3", "a".repeat(40))
+        );
+
+        let no_branch_or_tag = NativeSource {
+            revision: "b".repeat(40),
+            branch: None,
+            tag: None,
+            files: Vec::new(),
+        };
+        run(
+            &directory,
+            &recipe,
+            &directory,
+            &[
+                "/bin/sh",
+                "-ec",
+                "printf '%s|%s|%s' \"$SELF_HOST_GIT_COMMIT\" \"${SELF_HOST_GIT_BRANCH-unset}\" \"${SELF_HOST_GIT_TAG-unset}\" > omitted.txt",
+            ],
+            &no_branch_or_tag,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(directory.join("omitted.txt")).unwrap(),
+            format!("{}|unset|unset", "b".repeat(40))
+        );
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-ec",
+                "printf 'branch=%s tag=%s commit=%s secret=%s\\n' \"$SELF_HOST_GIT_BRANCH\" \"$SELF_HOST_GIT_TAG\" \"$SELF_HOST_GIT_COMMIT\" \"$API_TOKEN\"",
+            ])
+            .current_dir(&directory)
+            .env("API_TOKEN", "super-secret-value")
+            .env("SELF_HOST_GIT_TAG", "user-override-tag");
+        apply_git_metadata_env(&mut command, &source, |name| name == "SELF_HOST_GIT_TAG");
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+
+        let app_env = vec![
+            ("API_TOKEN".into(), "super-secret-value".into()),
+            ("SELF_HOST_GIT_TAG".into(), "user-override-tag".into()),
+        ];
+        let mut redactor = crate::redaction::Redactor::new(&app_env);
+        let redacted = String::from_utf8(redactor.push(&output.stdout, true)).unwrap();
+        assert_eq!(
+            redacted,
+            format!(
+                "branch=main tag=[redacted] commit={} secret=[redacted]\n",
+                "a".repeat(40)
+            )
+        );
+        assert!(redacted.contains("branch=main"));
+
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

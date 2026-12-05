@@ -1,4 +1,6 @@
-use super::{GitSource, SourceError, contained_path, dockerfile_policy, invalid, nonroot_user};
+use super::{
+    GitMetadata, GitSource, SourceError, contained_path, dockerfile_policy, invalid, nonroot_user,
+};
 use crate::docker::{DockerRuntime, SourceBuild};
 use serde_yaml::{Mapping, Value};
 use std::collections::BTreeMap;
@@ -88,7 +90,7 @@ pub(super) async fn compose(
     compose_path: &str,
     source: &GitSource,
     app_id: &str,
-    revision: &str,
+    metadata: &GitMetadata,
     secrets: &BTreeMap<String, PathBuf>,
     registry: Option<&Path>,
     redactions: &crate::redaction::Secrets,
@@ -228,6 +230,9 @@ pub(super) async fn compose(
             if args.keys().any(|name| !super::valid_input_name(name)) {
                 return Err(invalid("build argument name is invalid"));
             }
+            for (name, value) in metadata.build_args() {
+                args.entry(name).or_insert(value);
+            }
             let base_images = dockerfile_policy(
                 &std::fs::read_to_string(&dockerfile)?,
                 source.strict_build,
@@ -239,7 +244,7 @@ pub(super) async fn compose(
                 tag: format!(
                     "{}:{}-{:016x}",
                     super::image_repository(app_id),
-                    &revision[..12],
+                    &metadata.commit[..12],
                     rand::random::<u64>()
                 ),
                 secrets: redactions.with_build_args(&args),

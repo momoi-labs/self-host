@@ -413,13 +413,18 @@ async fn compose_rejects_build_and_env_file_escapes_root_and_host_mounts() {
     ] {
         std::fs::write(workspace.0.join("compose.yaml"), text).unwrap();
         let mut images = BTreeMap::new();
+        let metadata = GitMetadata {
+            commit: "0123456789012345678901234567890123456789".into(),
+            branch: None,
+            tag: None,
+        };
         assert!(
             materialize::compose(
                 &workspace.0,
                 "compose.yaml",
                 &source("https://example.invalid/repo.git".into()),
                 "fixture",
-                "0123456789012345678901234567890123456789",
+                &metadata,
                 &BTreeMap::new(),
                 None,
                 &crate::redaction::Secrets::default(),
@@ -580,5 +585,425 @@ async fn inspection_lists_the_commits_since_a_deployed_one() {
     assert!(!unknown.complete);
     assert_eq!(unknown.commits.len(), 3);
     assert!(std::fs::read_dir(&storage).unwrap().next().is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn git_metadata_resolves_head_branches_tags_shas_and_ambiguities() {
+    let workspace = workspace();
+    let bare = workspace.0.join("repo.git");
+    std::fs::create_dir(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    let work = workspace.0.join("work");
+    std::fs::create_dir(&work).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    std::fs::write(work.join("Dockerfile"), "FROM alpine:3.21\nUSER 1001\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c1"]);
+    let c1 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "v1.0.0"]);
+    git(&work, &["tag", "-a", "v1.1.0", "-m", "annotated v1.1.0"]);
+    git(&work, &["branch", "rel-both"]);
+
+    std::fs::write(work.join("file"), "c2").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c2"]);
+    let c2 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "same"]);
+
+    std::fs::write(work.join("file"), "c3").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c3"]);
+    let c3 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "v2.0.0"]);
+    git(&work, &["branch", "rel-light"]);
+    git(&work, &["branch", "same"]);
+
+    std::fs::write(work.join("file"), "c4").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c4"]);
+    let c4 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "-a", "v2.1.0", "-m", "annotated v2.1.0"]);
+    git(&work, &["branch", "rel-ann"]);
+
+    std::fs::write(work.join("file"), "c5").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c5"]);
+    let c5 = git(&work, &["rev-parse", "HEAD"]);
+
+    git(&work, &["checkout", "-b", "both"]);
+    std::fs::write(work.join("file"), "c6").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "c6"]);
+    let c6 = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "both"]);
+
+    git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&work, &["push", "origin", "--all"]);
+    git(&work, &["push", "origin", "--tags"]);
+
+    let (base_url, server) = fixture_server(workspace.0.clone()).await;
+    let repository = base_url.replace("/repo/.git", "/repo.git");
+    let storage = workspace.0.join("private");
+
+    let run_build = |git_ref: &str, pinned: Option<&str>| {
+        let repository = repository.clone();
+        let storage = storage.clone();
+        let git_ref = git_ref.to_owned();
+        let pinned = pinned.map(str::to_owned);
+        async move {
+            let docker = FakeDocker::new();
+            let mut input = source(repository);
+            input.git_ref = git_ref;
+            build(&storage, "meta-app", &input, pinned.as_deref(), &docker)
+                .await
+                .unwrap();
+            let args = docker.source_build_args.lock().unwrap().pop().unwrap();
+            assert!(!args.contains_key("SOURCE_COMMIT"));
+            args
+        }
+    };
+
+    let head = run_build("HEAD", None).await;
+    assert_eq!(
+        head.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c5.as_str())
+    );
+    assert_eq!(
+        head.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("main")
+    );
+    assert!(!head.contains_key("SELF_HOST_GIT_TAG"));
+
+    for branch_ref in ["main", "refs/heads/main"] {
+        let args = run_build(branch_ref, None).await;
+        assert_eq!(
+            args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+            Some(c5.as_str())
+        );
+        assert_eq!(
+            args.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+            Some("main")
+        );
+        assert!(!args.contains_key("SELF_HOST_GIT_TAG"));
+    }
+
+    for tag_ref in ["v1.0.0", "refs/tags/v1.0.0"] {
+        let args = run_build(tag_ref, None).await;
+        assert_eq!(
+            args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+            Some(c1.as_str())
+        );
+        assert!(!args.contains_key("SELF_HOST_GIT_BRANCH"));
+        assert_eq!(
+            args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+            Some("v1.0.0")
+        );
+    }
+
+    for tag_ref in ["v2.1.0", "refs/tags/v2.1.0"] {
+        let args = run_build(tag_ref, None).await;
+        assert_eq!(
+            args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+            Some(c4.as_str())
+        );
+        assert!(!args.contains_key("SELF_HOST_GIT_BRANCH"));
+        assert_eq!(
+            args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+            Some("v2.1.0")
+        );
+    }
+
+    let rel_light = run_build("rel-light", None).await;
+    assert_eq!(
+        rel_light.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c3.as_str())
+    );
+    assert_eq!(
+        rel_light.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("rel-light")
+    );
+    assert_eq!(
+        rel_light.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v2.0.0")
+    );
+
+    let rel_ann = run_build("rel-ann", None).await;
+    assert_eq!(
+        rel_ann.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c4.as_str())
+    );
+    assert_eq!(
+        rel_ann.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("rel-ann")
+    );
+    assert_eq!(
+        rel_ann.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v2.1.0")
+    );
+
+    let rel_both = run_build("rel-both", None).await;
+    assert_eq!(
+        rel_both.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c1.as_str())
+    );
+    assert_eq!(
+        rel_both.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("rel-both")
+    );
+    assert_eq!(
+        rel_both.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v1.1.0")
+    );
+
+    let raw_sha = run_build(&c5, None).await;
+    assert_eq!(
+        raw_sha.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c5.as_str())
+    );
+    assert!(!raw_sha.contains_key("SELF_HOST_GIT_BRANCH"));
+    assert!(!raw_sha.contains_key("SELF_HOST_GIT_TAG"));
+
+    let same_unqualified = run_build("same", None).await;
+    assert_eq!(
+        same_unqualified
+            .get("SELF_HOST_GIT_COMMIT")
+            .map(String::as_str),
+        Some(c2.as_str())
+    );
+    assert!(!same_unqualified.contains_key("SELF_HOST_GIT_BRANCH"));
+    assert_eq!(
+        same_unqualified
+            .get("SELF_HOST_GIT_TAG")
+            .map(String::as_str),
+        Some("same")
+    );
+
+    let same_branch = run_build("refs/heads/same", None).await;
+    assert_eq!(
+        same_branch.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(c3.as_str())
+    );
+    assert_eq!(
+        same_branch.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("same")
+    );
+    assert_eq!(
+        same_branch.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v2.0.0")
+    );
+
+    let both_same_commit = run_build("both", None).await;
+    assert_eq!(
+        both_same_commit
+            .get("SELF_HOST_GIT_COMMIT")
+            .map(String::as_str),
+        Some(c6.as_str())
+    );
+    assert_eq!(
+        both_same_commit
+            .get("SELF_HOST_GIT_BRANCH")
+            .map(String::as_str),
+        Some("both")
+    );
+    assert_eq!(
+        both_same_commit
+            .get("SELF_HOST_GIT_TAG")
+            .map(String::as_str),
+        Some("both")
+    );
+
+    for tag_ref in ["v2.1.0", "refs/tags/v2.1.0"] {
+        let mismatched = run_build(tag_ref, Some(&c5)).await;
+        assert_eq!(
+            mismatched.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+            Some(c5.as_str())
+        );
+        assert!(!mismatched.contains_key("SELF_HOST_GIT_BRANCH"));
+        assert!(!mismatched.contains_key("SELF_HOST_GIT_TAG"));
+    }
+
+    let mut native_input = source(repository);
+    native_input.git_ref = "rel-ann".into();
+    let native = native_checkout(&storage, &native_input, None)
+        .await
+        .unwrap();
+    assert_eq!(native.revision, c4);
+    assert_eq!(native.branch.as_deref(), Some("rel-ann"));
+    assert_eq!(native.tag.as_deref(), Some("v2.1.0"));
+    assert!(native.files.iter().all(|f| !f.path.starts_with(".git")));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose() {
+    let workspace = workspace();
+    let repo = workspace.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("Dockerfile"), "FROM alpine:3.21\nUSER 1001\n").unwrap();
+    std::fs::write(
+        repo.join("compose.yaml"),
+        "services:\n  web:\n    build:\n      context: .\n      args:\n        SELF_HOST_GIT_COMMIT: from-compose\n        SELF_HOST_GIT_BRANCH: from-compose\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["tag", "-a", "v1.2.3", "-m", "release"]);
+
+    let (repository, server) = fixture_server(workspace.0.clone()).await;
+    let storage = workspace.0.join("private");
+
+    let mut dockerfile_source = source(repository.clone());
+    for index in 0..128 {
+        dockerfile_source
+            .build_args
+            .insert(format!("USER_ARG_{index}"), format!("val-{index}"));
+    }
+    let docker = FakeDocker::new();
+    build(&storage, "limit-app", &dockerfile_source, None, &docker)
+        .await
+        .unwrap();
+    let args = docker.source_build_args.lock().unwrap().pop().unwrap();
+    assert_eq!(args.len(), 131);
+    assert_eq!(
+        args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(commit.as_str())
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v1.2.3")
+    );
+
+    let mut override_source = source(repository.clone());
+    override_source
+        .build_args
+        .insert("SELF_HOST_GIT_COMMIT".into(), "from-user".into());
+    override_source
+        .build_args
+        .insert("SELF_HOST_GIT_TAG".into(), "custom-tag".into());
+    let docker = FakeDocker::new();
+    build(&storage, "override-app", &override_source, None, &docker)
+        .await
+        .unwrap();
+    let args = docker.source_build_args.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some("from-user")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("custom-tag")
+    );
+
+    let mut compose_source = source(repository);
+    compose_source.compose_path = Some("compose.yaml".into());
+    compose_source
+        .build_args
+        .insert("SELF_HOST_GIT_COMMIT".into(), "from-user".into());
+    let docker = FakeDocker::new();
+    build(&storage, "compose-app", &compose_source, None, &docker)
+        .await
+        .unwrap();
+    let args = docker.source_build_args.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some("from-user")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("from-compose")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v1.2.3")
+    );
+
+    let compose_dir = workspace.0.join("compose-limit");
+    std::fs::create_dir(&compose_dir).unwrap();
+    std::fs::write(
+        compose_dir.join("Dockerfile"),
+        "FROM alpine:3.21\nUSER 1001\n",
+    )
+    .unwrap();
+    let mut compose_yaml =
+        String::from("services:\n  web:\n    build:\n      context: .\n      args:\n");
+    for index in 0..64 {
+        compose_yaml.push_str(&format!("        COMPOSE_ARG_{index}: v{index}\n"));
+    }
+    std::fs::write(compose_dir.join("compose.yaml"), &compose_yaml).unwrap();
+    let mut limit_source = source("https://example.invalid/repo.git".into());
+    for index in 0..64 {
+        limit_source
+            .build_args
+            .insert(format!("USER_ARG_{index}"), format!("u{index}"));
+    }
+    let metadata = GitMetadata {
+        commit: commit.clone(),
+        branch: Some("main".into()),
+        tag: Some("v1.2.3".into()),
+    };
+    let docker = FakeDocker::new();
+    let mut images = BTreeMap::new();
+    materialize::compose(
+        &compose_dir,
+        "compose.yaml",
+        &limit_source,
+        "compose-limit",
+        &metadata,
+        &BTreeMap::new(),
+        None,
+        &crate::redaction::Secrets::default(),
+        &docker,
+        &mut images,
+    )
+    .await
+    .unwrap();
+    let args = docker.source_build_args.lock().unwrap().pop().unwrap();
+    assert_eq!(args.len(), 131);
+    assert_eq!(
+        args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
+        Some(commit.as_str())
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_BRANCH").map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        args.get("SELF_HOST_GIT_TAG").map(String::as_str),
+        Some("v1.2.3")
+    );
+
+    limit_source
+        .build_args
+        .insert("EXTRA_ARG_129".into(), "overflow".into());
+    let mut images = BTreeMap::new();
+    assert!(
+        materialize::compose(
+            &compose_dir,
+            "compose.yaml",
+            &limit_source,
+            "compose-limit",
+            &metadata,
+            &BTreeMap::new(),
+            None,
+            &crate::redaction::Secrets::default(),
+            &docker,
+            &mut images,
+        )
+        .await
+        .is_err()
+    );
+
     server.abort();
 }
