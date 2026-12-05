@@ -309,10 +309,12 @@ async fn custom_image_id(api: &Api, name: &str) -> anyhow::Result<String> {
 }
 
 pub(super) async fn database_id(api: &Api, name: &str) -> anyhow::Result<String> {
-    let app = api
-        .application(name)
-        .await
-        .map_err(|_| anyhow::anyhow!("Database '{name}' not found"))?;
+    let app = api.application(name).await.map_err(|error| {
+        match error.downcast_ref::<super::NotFound>() {
+            Some(_) => anyhow::anyhow!("Database '{name}' not found"),
+            None => error,
+        }
+    })?;
     anyhow::ensure!(
         !app["managed_postgres"].is_null(),
         "'{name}' is an Application, not a database"

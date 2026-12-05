@@ -312,10 +312,21 @@ enum EnvCommand {
 /// here means a failure on the Host prints exactly like one raised in the CLI,
 /// instead of arriving as one line of JSON.
 fn api_error(what: &str, status: reqwest::StatusCode, body: &str) -> anyhow::Error {
-    let report = serde_json::from_str::<ErrorReport>(body)
-        .unwrap_or_else(|_| ErrorReport::plain(body.trim()));
-
+    let mut report = error_report(body);
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        let hint = "Run 'self-host account use-key' with a current key";
+        let error = report.error.trim_end_matches('.');
+        report.error = if error.is_empty() {
+            hint.to_owned()
+        } else {
+            format!("{error}. {hint}")
+        };
+    }
     chain_from(report).context(format!("{what} ({status})"))
+}
+
+fn error_report(body: &str) -> ErrorReport {
+    serde_json::from_str::<ErrorReport>(body).unwrap_or_else(|_| ErrorReport::plain(body.trim()))
 }
 
 /// Stacks a report back into an `anyhow` chain, innermost cause first, so
@@ -752,7 +763,9 @@ async fn run_account_use_key_command() -> anyhow::Result<()> {
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(api_error("The key was not accepted", status, &text));
+        return Err(
+            chain_from(error_report(&text)).context(format!("The key was not accepted ({status})"))
+        );
     }
     let who: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
     config.api_key = key.to_owned();
@@ -2232,6 +2245,33 @@ fn with_port(listen_addr: &str, port: Option<u16>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unauthorized_answer_points_to_use_key() {
+        let error = api_error(
+            "List failed",
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":"invalid api key","caused_by":[]}"#,
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "List failed (401 Unauthorized): invalid api key. Run 'self-host account use-key' with a current key"
+        );
+        let ended = api_error(
+            "List failed",
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":"invalid api key.","caused_by":[]}"#,
+        );
+        assert_eq!(
+            format!("{ended:#}"),
+            "List failed (401 Unauthorized): invalid api key. Run 'self-host account use-key' with a current key"
+        );
+        let empty = api_error("List failed", reqwest::StatusCode::UNAUTHORIZED, "");
+        assert_eq!(
+            format!("{empty:#}"),
+            "List failed (401 Unauthorized): Run 'self-host account use-key' with a current key"
+        );
+    }
 
     #[test]
     fn version_flag_prints_the_package_version() {

@@ -47,6 +47,7 @@ impl Api {
         what: &str,
     ) -> anyhow::Result<Value> {
         let url = format!("{}{path}", self.config.api_base_url.trim_end_matches('/'));
+        let requested = reqwest::Url::parse(&url).ok();
         let mut request = self
             .client
             .request(method, url)
@@ -56,6 +57,13 @@ impl Api {
         }
         let response = request.send().await?;
         let status = response.status();
+        let redirected = Some(response.url()) != requested.as_ref();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("no content type")
+            .to_owned();
         let text = response.text().await?;
         if !status.is_success() {
             return Err(crate::api_error(what, status, &text));
@@ -63,7 +71,12 @@ impl Api {
         if text.trim().is_empty() {
             return Ok(Value::Null);
         }
-        Ok(serde_json::from_str(&text)?)
+        serde_json::from_str(&text).map_err(|_| {
+            anyhow::anyhow!(
+                "{what}: {}the server answered {status} with {content_type}, not JSON. Check that api_base_url in the CLI config points at the Platform API",
+                if redirected { "after a redirect, " } else { "" }
+            )
+        })
     }
 
     /// The Application with this exact name, as `GET /apps` lists it.
@@ -74,9 +87,20 @@ impl Api {
             .flatten()
             .find(|app| app["name"].as_str() == Some(name))
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Application '{name}' not found"))
+            .ok_or_else(|| NotFound(format!("Application '{name}' not found")).into())
     }
 }
+
+#[derive(Debug)]
+pub struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
 
 /// Whether a task has finished: `None` while it is queued or running, then its
 /// event, or the failure it recorded.
@@ -135,4 +159,73 @@ pub fn confirm(question: &str) -> anyhow::Result<bool> {
 
 pub fn str<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or("-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Router,
+        response::{Html, Redirect},
+        routing::get,
+    };
+
+    #[tokio::test]
+    async fn a_non_json_answer_names_its_status_content_type_and_redirect() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let router = Router::new()
+            .route("/apps", get(|| async { Html("<html></html>") }))
+            .route("/old/apps", get(|| async { Redirect::temporary("/apps") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let hint = "not JSON. Check that api_base_url in the CLI config points at the Platform API";
+        for (prefix, redirect) in [("", ""), ("/old", "after a redirect, ")] {
+            let api = Api {
+                client: reqwest::Client::new(),
+                config: CliConfig {
+                    api_base_url: format!("{base}{prefix}"),
+                    api_key: "key".into(),
+                },
+            };
+            let error = api.get("/apps", "List failed").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "List failed: {redirect}the server answered 200 OK with text/html; charset=utf-8, {hint}"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_database_lookup_keeps_an_unauthorized_answer() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let router = Router::new().route(
+            "/apps",
+            get(|| async {
+                (
+                    reqwest::StatusCode::UNAUTHORIZED,
+                    r#"{"error":"invalid api key","caused_by":[]}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let api = Api {
+            client: reqwest::Client::new(),
+            config: CliConfig {
+                api_base_url: base,
+                api_key: "retired".into(),
+            },
+        };
+        let error = databases::database_id(&api, "keiko-prod")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "List failed (401 Unauthorized): invalid api key. Run 'self-host account use-key' with a current key"
+        );
+    }
 }
