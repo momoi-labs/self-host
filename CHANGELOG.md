@@ -1,5 +1,31 @@
 # self-host
 
+## 0.28.0
+
+### Minor Changes
+
+- afbe7cc: Added `--no-console` and `--tailnet-console` to `self-host serve`.
+  `--no-console` disables the web console, browser passkey login, public
+  `console.`/`admin.` proxy routes and HTTP `/setup` while keeping published
+  Applications, the loopback Operator API and tailnet agent access running.
+  `--tailnet-console` serves the console only on the Host's Tailscale name
+  (`https://<host>.<tailnet>.ts.net`), disables the public console routes and
+  HTTP `/setup`, refuses non-tailnet peers on the proxy, and binds passkeys to
+  the tailnet origin automatically.
+- 60788fe: Git builds now inject `SELF_HOST_GIT_COMMIT`, `SELF_HOST_GIT_BRANCH`, and `SELF_HOST_GIT_TAG` automatically while keeping `.git` removed from the build context. Container and Compose builds receive them as build arguments, and native Git builds receive them as build environment variables. `SELF_HOST_GIT_BRANCH` is omitted when the selected ref does not resolve to a branch, `SELF_HOST_GIT_TAG` is omitted when no tag points at the built commit, and user-supplied build arguments, Compose `build.args`, or Application Variables always override the injected values.
+
+### Patch Changes
+
+- e2a2ab3: The console shows the release tag only on a release build. Any other
+  build shows `snapshot` and its commit, so a snapshot on a server is easy
+  to tell apart from a release.
+- b77181c: Git builds now show their real output. A container or Compose Git deploy
+  records its checkout, build and start as stages, and the console's Last
+  update tab shows each stage's build log. A failed build names Docker's own
+  error, such as `"/.git": not found`, instead of saying the output was
+  withheld. Credentials, build secrets, registry auth, secret-named build
+  arguments and Host paths are cut out before any line is stored.
+
 ## 0.27.0
 
 ### Minor Changes
