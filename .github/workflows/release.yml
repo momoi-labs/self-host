@@ -86,11 +86,11 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_LTO: thin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.VERSION == 'snapshot' && github.sha || env.VERSION }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
@@ -114,10 +114,18 @@ jobs:
           target: ${{ matrix.target }}
           cache-key: release-${{ matrix.target }}
 
-      - uses: mlugg/setup-zig@v1
+      - name: Install Zig
         if: runner.os == 'Linux'
-        with:
-          version: 0.13.0
+        run: |
+          case "$RUNNER_ARCH" in
+            X64) arch=x86_64 sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
+            ARM64) arch=aarch64 sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+            *) echo "Unsupported RUNNER_ARCH: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-$arch-0.13.0.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+          echo "$sum  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-linux-$arch-0.13.0" >> "$GITHUB_PATH"
 
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -132,7 +140,7 @@ jobs:
           files=(self-host s6)
           tar czf "$TARGET.tar.gz" -C "target/$TARGET/release" "${files[@]}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: binary-${{ matrix.target }}
           path: ${{ matrix.target }}.tar.gz
@@ -143,7 +151,7 @@ jobs:
     needs: [plan, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.VERSION == 'snapshot' && github.sha || env.VERSION }}
           fetch-depth: 0
@@ -154,7 +162,7 @@ jobs:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: test -n "$HOMEBREW_TAP_TOKEN" || { echo "Missing HOMEBREW_TAP_TOKEN"; exit 1; }
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: binary-*
           path: prebuilt
@@ -168,7 +176,7 @@ jobs:
             tar xzf "$archive" -C "prebuilt/$target"
           done
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 24
 
@@ -183,7 +191,7 @@ jobs:
           toolchain: stable
           cache: false
 
-      - uses: goreleaser/goreleaser-action@v6
+      - uses: goreleaser/goreleaser-action@v7
         if: needs.plan.outputs.partial != 'true'
         with:
           version: v2.20.2
@@ -214,7 +222,7 @@ jobs:
             gh release delete snapshot --cleanup-tag --yes
           fi
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         if: env.VERSION == 'snapshot'
         with:
           tag_name: snapshot
