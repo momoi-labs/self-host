@@ -161,6 +161,7 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
             "stop",
             tasks::Work::StopApplication {
                 id: "provider".into(),
+                slot: None,
             },
             vec![("container", "completed")],
         ),
@@ -168,6 +169,7 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
             "start",
             tasks::Work::StartApplication {
                 id: "provider".into(),
+                slot: None,
             },
             vec![
                 ("image", "completed"),
@@ -180,6 +182,7 @@ async fn provision_recreate_and_lifecycle_report_real_stages_with_database_subje
             tasks::Work::RestartApplication {
                 id: "provider".into(),
                 pull: false,
+                slot: None,
             },
             vec![("container", "completed"), ("ready", "completed")],
         ),
@@ -705,6 +708,7 @@ async fn import_progress_belongs_to_database_and_leaves_the_consumer_free() {
         audit::Subject::new("application", "consumer", "consumer"),
         tasks::Work::StartApplication {
             id: "consumer".into(),
+            slot: None,
         },
     )
     .await

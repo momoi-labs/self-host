@@ -70,6 +70,7 @@ http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), Handler).serve_forever()
             build: vec![],
             worker: None,
             port: Some(port),
+            replicas: 1,
             limits: Default::default(),
             recipe: Default::default(),
         }),
@@ -201,7 +202,7 @@ async fn native_accounts_lifecycle_logs_and_process_groups() {
         assert_eq!(value["operator"], false);
         assert_eq!(value["peer"], false);
     }
-    let mut logs = runtime.logs(&a).await.unwrap();
+    let mut logs = runtime.logs(&a, None).await.unwrap();
     let log = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let line = logs.recv().await.unwrap();
@@ -229,7 +230,7 @@ async fn native_accounts_lifecycle_logs_and_process_groups() {
     assert!(recovered, "s6 did not recover the Application");
     gone(original["child"].as_i64().unwrap() as i32).await;
     let before_stop = response(a_port).await;
-    runtime.stop(&a).await.unwrap();
+    runtime.stop(&a, None).await.unwrap();
     gone(before_stop["child"].as_i64().unwrap() as i32).await;
     assert_eq!(response(b_port).await["uid"], other["uid"]);
     let reconnected = HelperRuntime::default();
@@ -244,9 +245,9 @@ async fn native_accounts_lifecycle_logs_and_process_groups() {
         .await
         .unwrap();
     assert!(!reconnected.status(&a).await.unwrap().intended_running);
-    reconnected.start(&a).await.unwrap();
+    reconnected.start(&a, None).await.unwrap();
     assert_eq!(response(a_port).await["secret"], "changed-secret");
-    reconnected.restart(&a).await.unwrap();
+    reconnected.restart(&a, None).await.unwrap();
     reconnected.remove(&a, false).await.unwrap();
     // The account is retired, not deleted: macOS needs Full Disk Access to
     // delete a record and the daemon has none (#168). A retry is a no-op.

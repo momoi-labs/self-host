@@ -29,6 +29,7 @@ function fieldsOf(app?: App) {
     source: app?.git ? "git" : "home",
     git: gitFieldsOf(app?.git),
     workingDir: native?.working_dir ?? "",
+    replicas: String(native?.replicas ?? 1),
     cpu: native?.limits?.cpu_percent?.toString() ?? "",
     memory: native?.limits?.memory_bytes ? String(native.limits.memory_bytes / 1048576) : "",
     tasks: native?.limits?.max_tasks?.toString() ?? "",
@@ -58,6 +59,8 @@ export function NativeAppForm({ app, onSubmit, onCancel, onReload, definition }:
   const gitSource = fields.source === "git";
   const dirty = JSON.stringify(fields) !== JSON.stringify(saved);
   const validDependencies = fields.dependencies.every((dependency) => isVersion(dependency.version));
+  const parsedReplicas = Number(fields.replicas);
+  const validReplicas = fields.web || (Number.isInteger(parsedReplicas) && parsedReplicas >= 1 && parsedReplicas <= 64);
   const native = app?.runtime?.kind === "native" ? app.runtime : null;
   function change<K extends keyof typeof fields>(key: K, value: typeof fields[K]) { setFields({ ...fields, [key]: value }); }
 
@@ -93,6 +96,7 @@ export function NativeAppForm({ app, onSubmit, onCancel, onReload, definition }:
           ...(gitSource ? nativeGitBuild(fields) : {}),
           working_dir: fields.workingDir.trim() || null,
           port: fields.web ? Number(fields.port) : null,
+          replicas: fields.web ? 1 : parsedReplicas,
           limits: capabilities?.resource_limits ? {
             ...(fields.cpu ? { cpu_percent: Number(fields.cpu) } : {}),
             ...(fields.memory ? { memory_bytes: Math.round(Number(fields.memory) * 1048576) } : {}),
@@ -160,6 +164,9 @@ export function NativeAppForm({ app, onSubmit, onCancel, onReload, definition }:
             <ShellEditor id="native-command" required placeholder="node server.js --port 3000" value={fields.command} disabled={saving} onChange={(command) => { change("command", command); setCommandError(null); }} />
           </FormField>}
           <FormField id="native-directory" label="Working directory" value={fields.workingDir} onChange={(event) => change("workingDir", event.target.value)} disabled={saving} placeholder={gitSource ? "Repository context" : "Application home"} hint={gitSource ? "Relative to the repository context." : "Relative to the app home. Setup can create it."} />
+          {!fields.web ? (
+            <FormField id="native-replicas" label="Replicas" type="number" min={1} max={64} step={1} value={fields.replicas} onChange={(event) => change("replicas", event.target.value)} disabled={saving} hint="Parallel slots (1–64). Slots > 1 get isolated directories under slots/<slot> and SELF_HOST_SLOT metadata." />
+          ) : null}
         </Step>
         {capabilities?.resource_limits ? <Step title="Resource limits">
           <div className="field-row">
@@ -171,7 +178,10 @@ export function NativeAppForm({ app, onSubmit, onCancel, onReload, definition }:
         : null}
         <Step title="Publication">
           {app ? <KV><KVKey>Access</KVKey><KVValue>{fields.web ? "Hostname" : "No hostname"}</KVValue></KV> : (
-            <Select value={fields.web ? "web" : "unpublished"} onValueChange={(value) => change("web", value === "web")} disabled={saving || fields.worker}>
+            <Select value={fields.web ? "web" : "unpublished"} onValueChange={(value) => {
+              const web = value === "web";
+              setFields({ ...fields, web, ...(web ? { replicas: "1" } : {}) });
+            }} disabled={saving || fields.worker}>
               <FormField id="native-publication" label="Access" hint={fields.worker ? "Workers and static sites require Web publication on 127.0.0.1." : undefined}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
               </FormField>
@@ -204,7 +214,7 @@ export function NativeAppForm({ app, onSubmit, onCancel, onReload, definition }:
     <FormActions sticky tone={failure || commandError ? "danger" : dirty ? "warning" : "neutral"} message={app ? dirty ? gitSource ? "Unsaved changes. Saving builds the selected Git source." : "Unsaved changes." : gitSource ? "Saved. Use Update to review newer commits, or save to rebuild." : "Saved." : undefined}>
       {onCancel ? <Button type="button" size="sm" onClick={onCancel}>Cancel</Button> : null}
       {app && dirty ? <Button type="button" size="sm" disabled={saving} onClick={() => { setFields(saved); setFailure(null); setCommandError(null); }}>Discard</Button> : null}
-      <Button type="submit" size="sm" variant="primary" disabled={!capabilities?.available || saving || editingVariable || !validDependencies || !fields.name.trim() || (!fields.worker && !fields.command.trim()) || (fields.worker && (!gitSource || !fields.web || !fields.workerConfig.trim())) || (gitSource && !fields.git.repository.trim()) || (fields.web && !fields.port)}>{saving ? "Saving..." : app ? gitSource ? "Save and build" : "Save" : "Deploy"}</Button>
+      <Button type="submit" size="sm" variant="primary" disabled={!capabilities?.available || saving || editingVariable || !validDependencies || !validReplicas || !fields.name.trim() || (!fields.worker && !fields.command.trim()) || (fields.worker && (!gitSource || !fields.web || !fields.workerConfig.trim())) || (gitSource && !fields.git.repository.trim()) || (fields.web && !fields.port)}>{saving ? "Saving..." : app ? gitSource ? "Save and build" : "Save" : "Deploy"}</Button>
     </FormActions>
   </Form>;
 }

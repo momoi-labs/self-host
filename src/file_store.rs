@@ -1120,6 +1120,7 @@ mod tests {
             recipe: Default::default(),
             working_dir: None,
             port: Some(8080),
+            replicas: 1,
             limits: crate::native::ResourceLimits {
                 cpu_percent: None,
                 memory_bytes: Some(256 * 1024 * 1024),

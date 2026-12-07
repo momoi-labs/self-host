@@ -92,13 +92,13 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "deploy_app",
-        description: "Deploy a new Application from an image or a compose file, or an External Application that proxies to a LAN service. The body is the POST /apps request: name, image or compose, hostname, aliases, environment, route_rules. Returns a task id.",
+        description: "Deploy a new Application from an image, a compose file, a native process (with optional replicas for parallel slots), or an External Application that proxies to a LAN service. The body is the POST /apps request. Returns a task id.",
         scope: Scope::AppsWrite,
         input: deploy_input,
     },
     Tool {
         name: "update_app",
-        description: "Change an Application's image, compose file, web service, web port or hostname. A field left out keeps its value. For aliases, route rules, redirects or host rewrite, use set_routes. Returns a task id.",
+        description: "Change an Application's image, compose file, web service, web port, hostname, native runtime, or native replicas count. A field left out keeps its value. For aliases, route rules, redirects or host rewrite, use set_routes. Returns a task id.",
         scope: Scope::AppsWrite,
         input: update_input,
     },
@@ -110,21 +110,21 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "start_app",
-        description: "Start an Application. Returns a task id.",
+        description: "Start an Application, or one slot of a multi-replica native Application when 'slot' is set. Returns a task id.",
         scope: Scope::AppsWrite,
-        input: app_id,
+        input: app_lifecycle_input,
     },
     Tool {
         name: "stop_app",
-        description: "Stop an Application. Returns a task id.",
+        description: "Stop an Application, or one slot of a multi-replica native Application when 'slot' is set. Returns a task id.",
         scope: Scope::AppsWrite,
-        input: app_id,
+        input: app_lifecycle_input,
     },
     Tool {
         name: "restart_app",
-        description: "Restart an Application. Returns a task id.",
+        description: "Restart an Application, or one slot of a multi-replica native Application when 'slot' is set. Returns a task id.",
         scope: Scope::AppsWrite,
-        input: app_id,
+        input: app_lifecycle_input,
     },
     Tool {
         name: "set_env",
@@ -222,11 +222,32 @@ fn database_id() -> Value {
     )
 }
 
+fn app_lifecycle_input() -> Value {
+    object(
+        json!({
+            "id": { "type": "string", "description": "The Application's id" },
+            "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::native::lifecycle::MAX_REPLICAS,
+                "description": "Optional 1-based slot index to target on a native Application"
+            }
+        }),
+        &["id"],
+    )
+}
+
 fn app_logs_input() -> Value {
     object(
         json!({
             "id": { "type": "string" },
             "container": { "type": "string", "description": "One container of a compose Application" },
+            "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::native::lifecycle::MAX_REPLICAS,
+                "description": "Optional 1-based slot index of a native Application"
+            },
             "lines": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 }
         }),
         &["id"],
@@ -256,11 +277,31 @@ fn deploy_input() -> Value {
             "aliases": { "type": "array", "items": { "type": "string" } },
             "environment": { "type": "object", "additionalProperties": { "type": "string" } },
             "route_rules": { "type": "array", "items": { "type": "object" } },
+            "publication": {
+                "type": "object",
+                "description": "Optional publication mode: {\"kind\": \"web\"} (default) or {\"kind\": \"unpublished\"} (required for native replicas > 1).",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["web", "unpublished"] }
+                },
+                "required": ["kind"]
+            },
             "runtime": {
                 "type": "object",
-                "description": "Leave out for a container. For an External Application, a LAN service the proxy fronts: {\"kind\": \"external\", \"upstream\": \"https://192.168.1.1\", \"pin\": \"<SHA-256 fingerprint>\"}. The upstream is a private LAN IP address; the pin is optional and applies to https only.",
+                "description": "Leave out for a container. For a native Application: {\"kind\": \"native\", \"command\": [...], \"working_dir\": \"...\", \"replicas\": 1, \"port\": null, \"limits\": {}, \"recipe\": {}}. For an External Application: {\"kind\": \"external\", \"upstream\": \"https://192.168.1.1\", \"pin\": \"<SHA-256 fingerprint>\"}.",
                 "properties": {
                     "kind": { "type": "string", "enum": ["container", "native", "external"] },
+                    "command": { "type": "array", "items": { "type": "string" } },
+                    "working_dir": { "type": ["string", "null"] },
+                    "port": { "type": ["integer", "null"] },
+                    "replicas": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::native::lifecycle::MAX_REPLICAS,
+                        "default": 1,
+                        "description": "Parallel native slots (requires publication.kind = unpublished when > 1)"
+                    },
+                    "limits": { "type": "object" },
+                    "recipe": { "type": "object" },
                     "upstream": { "type": "string" },
                     "pin": { "type": "string" }
                 },
@@ -281,7 +322,17 @@ fn update_input() -> Value {
             "compose": { "type": "string" },
             "web_service": { "type": "string" },
             "web_port": { "type": "integer" },
-            "hostname": { "type": "string" }
+            "hostname": { "type": "string" },
+            "replicas": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::native::lifecycle::MAX_REPLICAS,
+                "description": "Scale a native Application to N parallel slots (merges into its native runtime)"
+            },
+            "runtime": {
+                "type": "object",
+                "description": "Updated runtime object (e.g. native runtime definition)"
+            }
         },
         "required": ["id"],
         "additionalProperties": false
@@ -524,6 +575,25 @@ fn without(args: &Value, keys: &[&str]) -> Value {
     Value::Object(body)
 }
 
+fn optional_slot(args: &Value) -> Result<Option<u32>, String> {
+    match args.get("slot") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let slot = value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v >= 1 && *v <= crate::native::lifecycle::MAX_REPLICAS)
+                .ok_or_else(|| {
+                    format!(
+                        "'slot' must be an integer between 1 and {}",
+                        crate::native::lifecycle::MAX_REPLICAS
+                    )
+                })?;
+            Ok(Some(slot))
+        }
+    }
+}
+
 fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
     Ok(match tool {
         "list_apps" | "list_databases" => call(Method::GET, "/apps".into(), None),
@@ -543,8 +613,16 @@ fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
         "list_events" | "wait_for_task" => call(Method::GET, "/events".into(), None),
         "app_logs" => {
             let mut path = format!("/apps/id/{}/logs", segment(args, "id")?);
+            let mut params = Vec::new();
             if let Ok(container) = segment(args, "container") {
-                path.push_str(&format!("?container={container}"));
+                params.push(format!("container={container}"));
+            }
+            if let Some(slot) = optional_slot(args)? {
+                params.push(format!("slot={slot}"));
+            }
+            if !params.is_empty() {
+                path.push('?');
+                path.push_str(&params.join("&"));
             }
             call(Method::GET, path, None)
         }
@@ -565,15 +643,37 @@ fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
                 .collect();
             if !unknown.is_empty() {
                 return Err(format!(
-                    "update_app does not take {}. Use set_routes for aliases, route_rules, redirects and rewrite_host. update_app takes id, image, compose, web_service, web_port and hostname.",
+                    "update_app does not take {}. Use set_routes for aliases, route_rules, redirects and rewrite_host. update_app takes id, image, compose, web_service, web_port, hostname, replicas and runtime.",
                     unknown.join(", ")
                 ));
             }
-            call(
-                Method::PUT,
-                format!("/apps/id/{}", segment(args, "id")?),
-                Some(without(args, &["id"])),
-            )
+            if let Some(replicas) = args.get("replicas") {
+                if args.get("runtime").is_some() {
+                    return Err("pass either 'replicas' or 'runtime', not both".into());
+                }
+                let valid = replicas
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .is_some_and(|v| (1..=crate::native::lifecycle::MAX_REPLICAS).contains(&v));
+                if !valid {
+                    return Err(format!(
+                        "'replicas' must be an integer between 1 and {}",
+                        crate::native::lifecycle::MAX_REPLICAS
+                    ));
+                }
+                // Read current app first so Caller can merge `replicas` into `runtime`.
+                call(
+                    Method::GET,
+                    format!("/apps/id/{}", segment(args, "id")?),
+                    None,
+                )
+            } else {
+                call(
+                    Method::PUT,
+                    format!("/apps/id/{}", segment(args, "id")?),
+                    Some(without(args, &["id"])),
+                )
+            }
         }
         "update_source" => {
             let known = source_input();
@@ -616,11 +716,11 @@ fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
         }
         "start_app" | "stop_app" | "restart_app" => {
             let action = tool.trim_end_matches("_app");
-            call(
-                Method::POST,
-                format!("/apps/id/{}/{action}", segment(args, "id")?),
-                None,
-            )
+            let mut path = format!("/apps/id/{}/{action}", segment(args, "id")?);
+            if let Some(slot) = optional_slot(args)? {
+                path.push_str(&format!("?slot={slot}"));
+            }
+            call(Method::POST, path, None)
         }
         "set_env" => call(
             Method::POST,
@@ -843,6 +943,9 @@ impl Caller {
         if tool == "update_source" {
             return self.update_source(tool, args, &call.path, &body).await;
         }
+        if tool == "update_app" && args.get("replicas").is_some() {
+            return self.update_replicas(tool, args, &call.path, &body).await;
+        }
         let body = match tool {
             "list_databases" => Value::Array(
                 body.as_array()
@@ -863,6 +966,31 @@ impl Caller {
             "app_logs" => tail(body, args),
             _ => body,
         };
+        tool_result(body)
+    }
+
+    async fn update_replicas(
+        &self,
+        tool: &str,
+        args: &Value,
+        path: &str,
+        current: &Value,
+    ) -> Value {
+        let Some(runtime) = current.get("runtime").and_then(Value::as_object) else {
+            return tool_error("this Application has no native runtime");
+        };
+        if runtime.get("kind").and_then(Value::as_str) != Some("native") {
+            return tool_error("replicas is only supported on native Applications");
+        }
+        let mut next_runtime = runtime.clone();
+        next_runtime.insert("replicas".into(), args["replicas"].clone());
+        let mut payload = without(args, &["id", "replicas"]);
+        payload["runtime"] = Value::Object(next_runtime);
+        let put = call(Method::PUT, path.to_owned(), Some(payload));
+        let (status, body) = self.send(tool, &put).await;
+        if !status.is_success() {
+            return tool_error(&failure(status, &body));
+        }
         tool_result(body)
     }
 

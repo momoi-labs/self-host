@@ -60,15 +60,21 @@ pub enum Work {
     },
     StartApplication {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     StopApplication {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     RestartApplication {
         id: String,
         /// Pull newer images first. Tasks queued before this existed did not.
         #[serde(default)]
         pull: bool,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     /// `prune`: removes what removed Applications left behind (#200).
     Prune,
@@ -435,8 +441,8 @@ async fn execute<S: StateStore>(
     let docker = state.docker.as_ref();
     let routes = state.routes.as_ref();
     let provider_id = match &work {
-        Work::StartApplication { id }
-        | Work::StopApplication { id }
+        Work::StartApplication { id, .. }
+        | Work::StopApplication { id, .. }
         | Work::RestartApplication { id, .. }
         | Work::RemoveApplication { id, .. }
         | Work::RecoverApplication { id, .. }
@@ -525,7 +531,7 @@ async fn execute<S: StateStore>(
                 .map(|(_, changes)| changes)
                 .map_err(|e| ErrorReport::new(&e));
         }
-        Work::StartApplication { id } => {
+        Work::StartApplication { id, slot } => {
             if _database_operation.is_some() {
                 return crate::postgres::operate(&state, &id, "start", false).await;
             }
@@ -536,6 +542,7 @@ async fn execute<S: StateStore>(
                     routes,
                     &id,
                     "start",
+                    slot,
                 )
                 .await
                 .map(drop)
@@ -547,15 +554,22 @@ async fn execute<S: StateStore>(
                     .map_err(|e| ErrorReport::new(&e))
             }
         }
-        Work::StopApplication { id } => {
+        Work::StopApplication { id, slot } => {
             if _database_operation.is_some() {
                 return crate::postgres::operate(&state, &id, "stop", false).await;
             }
             if native_application(store, &id).await? {
-                crate::native::lifecycle::operate(store, state.native.as_ref(), routes, &id, "stop")
-                    .await
-                    .map(drop)
-                    .map_err(|e| ErrorReport::new(&e))
+                crate::native::lifecycle::operate(
+                    store,
+                    state.native.as_ref(),
+                    routes,
+                    &id,
+                    "stop",
+                    slot,
+                )
+                .await
+                .map(drop)
+                .map_err(|e| ErrorReport::new(&e))
             } else {
                 apps::stop_application(store, docker, routes, &id)
                     .await
@@ -563,7 +577,7 @@ async fn execute<S: StateStore>(
                     .map_err(|e| ErrorReport::new(&e))
             }
         }
-        Work::RestartApplication { id, pull } => {
+        Work::RestartApplication { id, pull, slot } => {
             if _database_operation.is_some() {
                 return crate::postgres::operate(&state, &id, "restart", pull).await;
             }
@@ -574,6 +588,7 @@ async fn execute<S: StateStore>(
                     routes,
                     &id,
                     "restart",
+                    slot,
                 )
                 .await
                 .map(|_| Vec::new())

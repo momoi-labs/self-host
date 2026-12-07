@@ -1270,7 +1270,7 @@ struct UpdateRoutesRequest {
     redirects: Option<Vec<crate::store::RedirectRule>>,
 }
 
-/// One container of an Application, as Docker sees it right now.
+/// One container or native slot of an Application, as its runtime sees it right now.
 #[derive(Serialize)]
 struct ServiceStateResponse {
     service: String,
@@ -1282,6 +1282,12 @@ struct ServiceStateResponse {
     restarts: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     health: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uptime_seconds: Option<u64>,
 }
 
 impl From<apps::ServiceState> for ServiceStateResponse {
@@ -1293,6 +1299,9 @@ impl From<apps::ServiceState> for ServiceStateResponse {
             exit_code: s.exit_code,
             restarts: s.restarts,
             health: s.health,
+            slot: s.slot,
+            pid: s.pid,
+            uptime_seconds: s.uptime_seconds,
         }
     }
 }
@@ -1583,6 +1592,9 @@ mod http_readiness_tests {
             exit_code: Some(0),
             restarts: Some(0),
             health: None,
+            slot: None,
+            pid: None,
+            uptime_seconds: None,
         }
     }
 
@@ -2070,14 +2082,50 @@ async fn get_app<S: StateStore>(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct SlotQuery {
+    slot: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct SlotRequest {
+    slot: Option<u32>,
+}
+
+fn resolve_slot(query: Option<u32>, body: Option<u32>) -> Result<Option<u32>, &'static str> {
+    match (query, body) {
+        (Some(a), Some(b)) if a != b => {
+            Err("query parameter 'slot' and request body 'slot' do not match")
+        }
+        (Some(s), _) | (_, Some(s)) => Ok(Some(s)),
+        (None, None) => Ok(None),
+    }
+}
+
 /// Start, stop and restart act on what is already deployed. Each answers
 /// `202` with the Application as it stands now and the task that changes it.
 async fn start_app<S: StateStore>(
     state: axum::extract::State<AppState<S>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SlotQuery>,
+    body: axum::body::Bytes,
 ) -> Response {
-    lifecycle_response(&state, "start", id, |id| tasks::Work::StartApplication {
-        id,
+    let request = if body.is_empty() {
+        SlotRequest::default()
+    } else {
+        match serde_json::from_slice::<SlotRequest>(&body) {
+            Ok(request) => request,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        }
+    };
+    let slot = match resolve_slot(query.slot, request.slot) {
+        Ok(slot) => slot,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
+        }
+    };
+    lifecycle_response(&state, "start", id, slot, |id| {
+        tasks::Work::StartApplication { id, slot }
     })
     .await
 }
@@ -2085,19 +2133,40 @@ async fn start_app<S: StateStore>(
 async fn stop_app<S: StateStore>(
     state: axum::extract::State<AppState<S>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SlotQuery>,
+    body: axum::body::Bytes,
 ) -> Response {
-    lifecycle_response(&state, "stop", id, |id| tasks::Work::StopApplication { id }).await
+    let request = if body.is_empty() {
+        SlotRequest::default()
+    } else {
+        match serde_json::from_slice::<SlotRequest>(&body) {
+            Ok(request) => request,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        }
+    };
+    let slot = match resolve_slot(query.slot, request.slot) {
+        Ok(slot) => slot,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
+        }
+    };
+    lifecycle_response(&state, "stop", id, slot, |id| {
+        tasks::Work::StopApplication { id, slot }
+    })
+    .await
 }
 
 /// What a restart may say. Without `pull`, the Platform setting decides.
 #[derive(Deserialize, Default)]
 struct RestartRequest {
     pull: Option<bool>,
+    slot: Option<u32>,
 }
 
 async fn restart_app<S: StateStore>(
     state: axum::extract::State<AppState<S>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SlotQuery>,
     body: axum::body::Bytes,
 ) -> Response {
     // No body at all is how the CLI asks, and it means the same as `{}`.
@@ -2109,12 +2178,18 @@ async fn restart_app<S: StateStore>(
             Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
         }
     };
+    let slot = match resolve_slot(query.slot, request.slot) {
+        Ok(slot) => slot,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
+        }
+    };
     let pull = match request.pull {
         Some(pull) => pull,
         None => settings::pull_newer_images(&state).await,
     };
-    lifecycle_response(&state, "restart", id, |id| {
-        tasks::Work::RestartApplication { id, pull }
+    lifecycle_response(&state, "restart", id, slot, |id| {
+        tasks::Work::RestartApplication { id, pull, slot }
     })
     .await
 }
@@ -2123,12 +2198,18 @@ async fn lifecycle_response<S: StateStore>(
     state: &AppState<S>,
     action: &'static str,
     id: String,
+    slot: Option<u32>,
     job: impl FnOnce(String) -> tasks::Work,
 ) -> Response {
     let app = match apps::get_application(&state.store, &id).await {
         Ok(app) => app,
         Err(e) => return deploy_error_response(e),
     };
+    if slot.is_some()
+        && let Err(error) = native::lifecycle::validate_slot_target(&app, slot)
+    {
+        return deploy_error_response(DeployError::InvalidNative(error.to_string()));
+    }
     let subject = audit::Subject::new("application", app.id.clone(), app.name.clone());
     match tasks::enqueue(state, action, subject, job(id)).await {
         Ok(task_id) => {
@@ -2808,6 +2889,7 @@ async fn fetch_fingerprint(Json(body): Json<FingerprintRequest>) -> Response {
 #[derive(serde::Deserialize)]
 struct LogQuery {
     container: Option<String>,
+    slot: Option<u32>,
 }
 
 /// The CLI still addresses logs by name; the console addresses them by id.
@@ -2819,7 +2901,7 @@ async fn stream_logs<S: StateStore>(
     let Ok(Some(app)) = state.store.find_application_by_name(&name).await else {
         return logs_error_response(&apps::LogsError::NotFound(name));
     };
-    stream_logs_for(state, app, query.container).await
+    stream_logs_for(state, app, query.container, query.slot).await
 }
 
 async fn stream_logs_by_id<S: StateStore>(
@@ -2828,7 +2910,7 @@ async fn stream_logs_by_id<S: StateStore>(
     axum::extract::Query(query): axum::extract::Query<LogQuery>,
 ) -> Response {
     match state.store.get_application(&id).await {
-        Ok(Some(app)) => stream_logs_for(state, app, query.container).await,
+        Ok(Some(app)) => stream_logs_for(state, app, query.container, query.slot).await,
         Ok(None) => logs_error_response(&apps::LogsError::NotFound(id)),
         Err(err) => logs_error_response(&apps::LogsError::Store(err)),
     }
@@ -2841,6 +2923,7 @@ async fn stream_logs_for<S: StateStore>(
     state: axum::extract::State<AppState<S>>,
     app: apps::ApplicationRecord,
     container: Option<String>,
+    slot: Option<u32>,
 ) -> Response {
     if app.runtime.is_external() {
         return external_refusal("its logs stay on the device");
@@ -2853,6 +2936,9 @@ async fn stream_logs_for<S: StateStore>(
             )
                 .into_response();
         }
+        if let Err(error) = native::lifecycle::validate_slot_target(&app, slot) {
+            return deploy_error_response(DeployError::InvalidNative(error.to_string()));
+        }
         let mut values = match state.store.get_all_env(&app.id).await {
             Ok(env) => env
                 .into_iter()
@@ -2862,7 +2948,7 @@ async fn stream_logs_for<S: StateStore>(
             Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
         };
         values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-        return match state.native.logs(&app).await {
+        return match state.native.logs(&app, slot).await {
             Ok(receiver) => {
                 let stream =
                     tokio_stream::wrappers::ReceiverStream::new(receiver).map(move |mut line| {
@@ -2877,6 +2963,15 @@ async fn stream_logs_for<S: StateStore>(
             }
             Err(error) => deploy_error_response(DeployError::Native(error)),
         };
+    }
+    if slot.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorReport::plain(
+                "slot targeting is only supported for native Applications",
+            )),
+        )
+            .into_response();
     }
     let containers = match state.docker.application_containers(&app.id).await {
         Ok(names) => names,

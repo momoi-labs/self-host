@@ -2414,7 +2414,7 @@ fn short_image_id(id: Option<String>) -> String {
 
 // ── State ──────────────────────────────────────────────────────
 
-/// One container of an Application, as Docker sees it right now.
+/// One container or native slot of an Application, as its runtime sees it right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceState {
     pub service: String,
@@ -2424,6 +2424,12 @@ pub struct ServiceState {
     pub exit_code: Option<i64>,
     pub restarts: Option<u32>,
     pub health: Option<String>,
+    /// 1-based slot index for multi-replica native Applications.
+    pub slot: Option<u32>,
+    /// Supervised runner PID for native Applications, when running.
+    pub pid: Option<u32>,
+    /// Seconds the native slot has been running, when running.
+    pub uptime_seconds: Option<u64>,
 }
 
 /// The containers an Application is made of, as `(service, container)`. A
@@ -2469,6 +2475,9 @@ pub async fn service_states(
                 exit_code: Some(s.exit_code),
                 restarts: Some(s.restarts),
                 health: s.health,
+                slot: None,
+                pid: None,
+                uptime_seconds: None,
             },
             None => ServiceState {
                 service,
@@ -2477,6 +2486,9 @@ pub async fn service_states(
                 exit_code: None,
                 restarts: None,
                 health: None,
+                slot: None,
+                pid: None,
+                uptime_seconds: None,
             },
         });
     }
@@ -2494,9 +2506,21 @@ pub fn live_status(
         return (record.status.clone(), record.last_error.clone());
     }
 
+    let is_multi_slot_native = matches!(&record.runtime, Runtime::Native(def) if def.replicas > 1);
+    if is_multi_slot_native && services.iter().all(|s| s.state == "stopped") {
+        return (STATUS_STOPPED.into(), None);
+    }
+
     let reasons: Vec<String> = services
         .iter()
-        .filter(|s| s.state != "running" || s.health.as_deref() == Some("unhealthy"))
+        .filter(|s| {
+            // An intentionally stopped slot on a multi-slot native app does not
+            // mark the whole app as failed while sibling slots keep running.
+            if is_multi_slot_native && s.state == "stopped" && s.health.is_none() {
+                return false;
+            }
+            s.state != "running" || s.health.as_deref() == Some("unhealthy")
+        })
         .map(|s| match s.state.as_str() {
             "running" if s.health.as_deref() == Some("unhealthy") => {
                 format!("service '{}' is unhealthy", s.service)
@@ -5173,6 +5197,7 @@ services:
             worker: None,
             working_dir: None,
             port: Some(8080),
+            replicas: 1,
             limits: Default::default(),
             recipe: Default::default(),
         })

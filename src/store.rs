@@ -89,6 +89,10 @@ pub struct ExternalDefinition {
     pub pin: Option<String>,
 }
 
+pub const fn default_replicas() -> u32 {
+    1
+}
+
 /// What a Native Application runs and under which Application Account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeDefinition {
@@ -110,6 +114,9 @@ pub struct NativeDefinition {
     /// The loopback port the process listens on when it is a Web Target.
     #[serde(default)]
     pub port: Option<u16>,
+    /// Number of independent parallel slots to supervise (default 1, min 1).
+    #[serde(default = "default_replicas")]
+    pub replicas: u32,
     #[serde(default)]
     pub limits: crate::native::ResourceLimits,
     /// Tools and non-root setup commands installed before the process starts.
@@ -716,6 +723,7 @@ mod tests {
                 recipe: Default::default(),
                 working_dir: Some("app".into()),
                 port: Some(8080),
+                replicas: 1,
                 limits: crate::native::ResourceLimits {
                     cpu_percent: Some(150),
                     memory_bytes: Some(256 * 1024 * 1024),
@@ -739,6 +747,16 @@ mod tests {
             serde_json::from_str::<ApplicationRecord>(&json).unwrap(),
             record
         );
+    }
+
+    #[test]
+    fn native_definition_without_replicas_defaults_to_one() {
+        let json = r#"{
+            "account": "sf-app-k3n8qz4v2x1p",
+            "command": ["/bin/sleep", "300"]
+        }"#;
+        let def: NativeDefinition = serde_json::from_str(json).unwrap();
+        assert_eq!(def.replicas, 1);
     }
 
     #[test]

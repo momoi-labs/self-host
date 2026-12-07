@@ -75,6 +75,9 @@ impl Fixture {
             recipe: Default::default(),
             git_build: None,
             build_binary: None,
+            slot: None,
+            replicas: None,
+            slot_dir: None,
         }
     }
 }

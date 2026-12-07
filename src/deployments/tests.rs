@@ -505,7 +505,10 @@ async fn delivery_receipts_survive_retirement_and_restart_and_bind_the_payload()
         fingerprint: "fixture-payload".into(),
         task_id: String::new(),
     };
-    let work = tasks::Work::StopApplication { id: id.clone() };
+    let work = tasks::Work::StopApplication {
+        id: id.clone(),
+        slot: None,
+    };
     let (first, second) = tokio::join!(
         tasks::enqueue_once(&state, subject.clone(), work.clone(), delivery.clone()),
         tasks::enqueue_once(&state, subject.clone(), work.clone(), delivery.clone())

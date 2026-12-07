@@ -15,9 +15,9 @@ import { readJson } from "../lib/api.js";
 import { Logs } from "./Logs.js";
 
 /**
- * Multiple containers get a picker; switching replaces the stream.
+ * Multiple containers or native slots get a picker; switching replaces the stream.
  */
-export function AppLogPane({ id, native = false }: { id: string; native?: boolean }) {
+export function AppLogPane({ id, native = false, replicas = 1 }: { id: string; native?: boolean; replicas?: number }) {
   const list = useQuery({
     queryKey: ["apps", id, "containers"],
     queryFn: ({ signal }) => readJson<string[]>(`/apps/id/${encodeURIComponent(id)}/containers`, signal),
@@ -25,8 +25,12 @@ export function AppLogPane({ id, native = false }: { id: string; native?: boolea
   });
   const containers = list.data ?? null;
   const [chosen, setChosen] = useState("");
+  const [chosenSlot, setChosenSlot] = useState("all");
   // The first container until the Operator picks one, and again if theirs is gone.
   const container = containers?.includes(chosen) ? chosen : (containers?.[0] ?? "");
+  const slotCount = native ? Math.max(1, replicas) : 1;
+  const validSlot = chosenSlot === "all" || (Number(chosenSlot) >= 1 && Number(chosenSlot) <= slotCount);
+  const slot = validSlot ? chosenSlot : "all";
 
   if (list.isError && !containers) {
     return (
@@ -41,9 +45,9 @@ export function AppLogPane({ id, native = false }: { id: string; native?: boolea
   return (
     <>
       {/* The tab is already called Logs. Only a Compose Application with
-          several containers needs anything above the stream, and then it is
-          the picker. */}
-      {containers && containers.length > 1 ? (
+          several containers or a multi-slot native Application needs a picker
+          above the stream. */}
+      {!native && containers && containers.length > 1 ? (
         <Select value={container} onValueChange={setChosen}>
           <FormField id="log-container" label="Logs from container">
             <SelectTrigger className="mono">
@@ -60,12 +64,34 @@ export function AppLogPane({ id, native = false }: { id: string; native?: boolea
         </Select>
       ) : null}
 
+      {native && slotCount > 1 ? (
+        <Select value={slot} onValueChange={setChosenSlot}>
+          <FormField id="log-slot" label="Logs from slot">
+            <SelectTrigger className="mono">
+              <SelectValue />
+            </SelectTrigger>
+          </FormField>
+          <SelectContent>
+            <SelectItem value="all">All slots</SelectItem>
+            {Array.from({ length: slotCount }, (_, i) => String(i + 1)).map((n) => (
+              <SelectItem key={n} value={n}>
+                slot-{n}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      ) : null}
+
       <Logs
         label="Logs"
         url={
-          native ? `/apps/id/${encodeURIComponent(id)}/logs` : container
-            ? `/apps/id/${encodeURIComponent(id)}/logs?container=${encodeURIComponent(container)}`
-            : null
+          native
+            ? slot === "all"
+              ? `/apps/id/${encodeURIComponent(id)}/logs`
+              : `/apps/id/${encodeURIComponent(id)}/logs?slot=${encodeURIComponent(slot)}`
+            : container
+              ? `/apps/id/${encodeURIComponent(id)}/logs?container=${encodeURIComponent(container)}`
+              : null
         }
       />
     </>

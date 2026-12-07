@@ -311,7 +311,9 @@ edits finish inline without restarting the process.
 
 `environment` on creation reaches the first launch. Later Variable changes
 use the existing `/apps/<name>/env` routes and task queue. Identity Variables,
-`MISE_*`, the four XDG home paths, `CARGO_HOME` and `RUSTUP_HOME` are reserved.
+`MISE_*`, the four XDG home paths, `CARGO_HOME`, `RUSTUP_HOME`, and slot
+metadata Variables (`SELF_HOST_SLOT`, `SELF_HOST_REPLICA_INDEX`,
+`SELF_HOST_REPLICAS`, `SELF_HOST_SLOT_DIR`) are reserved.
 A stopped Application stays stopped when its Variables change.
 
 The existing detail and log API routes report s6 observation and stream
@@ -323,6 +325,124 @@ Removal stops the process tree and removes its generated supervision files.
 The Platform verifies account ownership, revokes the account and makes its
 retained home root-owned `0700`. It keeps the data and log files. Reusing a
 Linux uid cannot expose that retained home. Removal does not delete data.
+
+## Parallel slots (`replicas`)
+
+An unpublished Native Application can run `N` independent parallel slots on one
+Host by setting `runtime.replicas` (default `1`, minimum `1`, maximum `64`).
+Published Web Targets bind one loopback port and therefore require
+`replicas = 1`.
+
+### Backwards compatibility (`replicas == 1`)
+
+When `replicas` is omitted or `1`, the Platform keeps the exact legacy layout:
+
+- One s6 service directory `<root>/services/<id>` and log directory `<root>/logs/<id>`.
+- On Linux, one cgroup `<cgroup_root>/sf-app-<id>`.
+- Working directory stays `<home>` (or `<home>/<working_dir>`), and `services[0].service` stays `"main"`.
+- Logs remain unprefixed.
+
+### Per-slot isolation (`replicas > 1`)
+
+When `replicas > 1`, the Platform supervises `N` independent slots (`1..N`)
+under the Application Account `sf-app-<id>`:
+
+- **Supervision (Linux and macOS):** Each slot gets its own s6 service
+  directory `<root>/services/<id>-slot-<slot>` and private log directory
+  `<root>/logs/<id>-slot-<slot>`.
+- **Resource limits (Linux):** Slots run in child cgroups
+  `<cgroup_root>/sf-app-<id>/slot-<slot>` under the parent Application cgroup
+  `<cgroup_root>/sf-app-<id>`, which enforces `runtime.limits` across all slots
+  together while isolating OOM teardown (`memory.oom.group = 1`) per slot.
+- **Directory isolation:** For Application-home native apps, each slot runs in
+  `<workdir>/slots/<slot>` (created and owned by the Application Account, mode
+  `0750`), so stateful workers never share files such as `.runner`, `_work`,
+  `_tool` or `_diag`. For Git-backed native apps, the process runs in the
+  release checkout while `SELF_HOST_SLOT_DIR` points to the persistent
+  `<home>/slots/<slot>` directory.
+- **Injected slot environment:** Every slot receives these reserved variables
+  (also set for `replicas == 1` with slot `1` so scripts work unchanged before
+  and after scaling):
+  - `SELF_HOST_SLOT` = `1..N`
+  - `SELF_HOST_REPLICA_INDEX` = `1..N`
+  - `SELF_HOST_REPLICAS` = `N`
+  - `SELF_HOST_SLOT_DIR` = absolute path to the slot's isolated directory
+
+### Scaling and single-slot targeting
+
+- **Scale up (e.g. `2 -> 4`):** Creates and starts only the new slots (`3`, `4`)
+  without restarting healthy existing slots (`1`, `2`), and updates stored slot
+  metadata in place.
+- **Scale down (e.g. `4 -> 2`):** Gracefully stops (`SIGTERM` + `stop_grace_ms`),
+  disables, and removes excess s6 slot services (`4`, `3`) without restarting
+  surviving slots. Slot directories (`slots/3`, `slots/4`) are kept on disk so
+  scaling back up preserves slot state; delete the Application with
+  `delete_data` to purge them.
+- **Transitioning `1 <-> N`:** Moving between `replicas == 1` and `replicas > 1`
+  switches symmetrically between `<id>` / `<workdir>` and `<id>-slot-1..N` /
+  `<workdir>/slots/1..N`.
+- **Targeting a single slot:** Start, stop, restart, and logs act on all slots
+  by default. Pass `--slot <n>` in the CLI, `?slot=<n>` or `{"slot": n}` in
+  the HTTP API, `"slot": n` in MCP tools (`start_app`, `stop_app`,
+  `restart_app`, `app_logs`), or use the per-slot controls in the Console
+  Summary and Logs tabs.
+- **Status:** `GET /apps/id/<id>` and `self-host apps status <name>` return the
+  aggregate status plus per-slot entries (`slot-1` .. `slot-N`) with `state`
+  (`running`, `stopped`, `failed`), `health`, `pid`, and `uptime_seconds`.
+
+### Example: parallel GitHub Actions self-hosted runners
+
+Create a single unpublished native Application that downloads `actions/runner`
+once during `recipe.setup`, then copies/registers an independent runner inside
+each slot's `$SELF_HOST_SLOT_DIR` using `$SELF_HOST_SLOT` for its unique name:
+
+```json
+{
+  "name": "github-runner",
+  "publication": { "kind": "unpublished" },
+  "environment": {
+    "RUNNER_URL": "https://github.com/my-org",
+    "RUNNER_PREFIX": "home-server",
+    "RUNNER_TOKEN": "<registration-token>"
+  },
+  "runtime": {
+    "kind": "native",
+    "replicas": 3,
+    "recipe": {
+      "setup": [
+        "mkdir -p runner-dist",
+        "curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz",
+        "tar -xzf runner.tar.gz -C runner-dist && rm -f runner.tar.gz"
+      ]
+    },
+    "command": [
+      "/bin/sh",
+      "-c",
+      "set -eu; cd \"$SELF_HOST_SLOT_DIR\"; if [ ! -f ./run.sh ]; then cp -R \"$HOME/runner-dist/.\" .; fi; if [ ! -f .runner ]; then ./config.sh --unattended --url \"$RUNNER_URL\" --token \"$RUNNER_TOKEN\" --name \"${RUNNER_PREFIX}-${SELF_HOST_SLOT}\" --work _work --replace; fi; exec ./run.sh"
+    ]
+  }
+}
+```
+
+Operate and scale the runners from the CLI:
+
+```sh
+# Inspect aggregate health and per-slot PID/uptime
+self-host apps status github-runner
+
+# Scale up from 3 to 5 slots (slots 1..3 keep running undisturbed)
+self-host apps scale github-runner 5
+
+# Restart or stream logs for a single slot
+self-host apps restart github-runner --slot 2
+self-host logs github-runner --slot 2
+
+# Scale back down to 2 slots (slots 3..5 stop gracefully; their dirs stay on disk)
+self-host apps scale github-runner 2
+```
+
+On macOS, use the `actions-runner-osx-arm64-*.tar.gz` archive in `recipe.setup`;
+the same `replicas`, slot isolation, CLI, API, MCP, and Console controls apply.
 
 ## Console operation
 

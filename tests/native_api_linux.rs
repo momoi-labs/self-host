@@ -420,6 +420,7 @@ async fn api_lifecycle_keeps_identity_tasks_logs_intent_and_retained_data() {
         work: self_host::tasks::Work::RestartApplication {
             id: id.into(),
             pull: false,
+            slot: None,
         },
     };
     self_host::collection::TASKS
@@ -613,6 +614,7 @@ async fn api_requeues_unstarted_native_work_once() {
                     recipe: Default::default(),
                     working_dir: None,
                     port: None,
+                    replicas: 1,
                     limits: Default::default(),
                 },
             )),
@@ -943,7 +945,7 @@ async fn native_recipe_runs_once_non_root_preserves_stop_and_blocks_failed_setup
     .unwrap();
     assert!(log.contains("private setup: [redacted]"), "{log}");
     assert!(!log.contains("recipe-private-value"));
-    let mut logs = fixture.runtime.logs(&record).await.unwrap();
+    let mut logs = fixture.runtime.logs(&record, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         while !logs
             .recv()
@@ -1398,4 +1400,111 @@ async fn git_worker_runs_standalone_and_variable_edits_do_not_rebuild() {
     );
     fixture.action(&id, "stop").await;
     transport.abort();
+}
+
+#[tokio::test]
+#[ignore = "provisions accounts, cgroups and s6; root on disposable Linux"]
+async fn native_replicas_isolate_slots_and_reconcile_without_restarting_healthy_slots() {
+    let fixture = Fixture::new().await;
+    let cmd = [
+        "/bin/sh",
+        "-c",
+        "printf '%s|%s|%s|%s|%s\\n' \"$SELF_HOST_SLOT\" \"$SELF_HOST_REPLICA_INDEX\" \"$SELF_HOST_REPLICAS\" \"$SELF_HOST_SLOT_DIR\" \"$(pwd)\" > slot-info; echo \"slot=$SELF_HOST_SLOT pid=$$\"; exec sleep 300",
+    ];
+    let created = fixture
+        .request(
+            reqwest::Method::POST,
+            "/apps",
+            json!({
+                "name": "parallel-worker",
+                "runtime": {
+                    "kind": "native",
+                    "command": cmd,
+                    "replicas": 2,
+                    "limits": { "max_tasks": 32 }
+                },
+                "publication": { "kind": "unpublished" }
+            }),
+        )
+        .await;
+    let id = created.1["id"].as_str().unwrap().to_owned();
+    fixture.finish(created, "completed").await;
+
+    let home = fixture.runtime.home(&id).unwrap();
+    for slot in 1..=2_u32 {
+        let slot_dir = home.join("slots").join(slot.to_string());
+        let info = fs::read_to_string(slot_dir.join("slot-info")).unwrap();
+        assert_eq!(
+            info.trim(),
+            format!(
+                "{slot}|{slot}|2|{}|{}",
+                slot_dir.display(),
+                slot_dir.display()
+            )
+        );
+    }
+    let observed = fixture
+        .request(reqwest::Method::GET, &format!("/apps/id/{id}"), Value::Null)
+        .await;
+    assert_eq!(observed.1["status"], "running");
+    assert_eq!(observed.1["services"].as_array().unwrap().len(), 2);
+    let pid1_before = observed.1["services"][0]["pid"].as_u64().unwrap();
+    let pid2_before = observed.1["services"][1]["pid"].as_u64().unwrap();
+
+    // Scale up 2 -> 3: slots 1 & 2 keep their exact PIDs, slot 3 starts in slots/3.
+    let mut runtime = observed.1["runtime"].clone();
+    runtime["replicas"] = json!(3);
+    let scaled = fixture
+        .request(
+            reqwest::Method::PUT,
+            &format!("/apps/id/{id}"),
+            json!({ "runtime": runtime }),
+        )
+        .await;
+    fixture.finish(scaled, "completed").await;
+    let after_up = fixture
+        .request(reqwest::Method::GET, &format!("/apps/id/{id}"), Value::Null)
+        .await;
+    assert_eq!(after_up.1["services"].as_array().unwrap().len(), 3);
+    assert_eq!(after_up.1["services"][0]["pid"].as_u64(), Some(pid1_before));
+    assert_eq!(after_up.1["services"][1]["pid"].as_u64(), Some(pid2_before));
+    let slot3_dir = home.join("slots/3");
+    assert!(slot3_dir.join("slot-info").exists());
+
+    // Stop slot 2 only; slots 1 & 3 stay running.
+    let stop2 = fixture
+        .request(
+            reqwest::Method::POST,
+            &format!("/apps/id/{id}/stop?slot=2"),
+            Value::Null,
+        )
+        .await;
+    fixture.finish(stop2, "completed").await;
+    let after_stop2 = fixture
+        .request(reqwest::Method::GET, &format!("/apps/id/{id}"), Value::Null)
+        .await;
+    assert_eq!(after_stop2.1["status"], "running");
+    assert_eq!(after_stop2.1["services"][0]["state"], "running");
+    assert_eq!(after_stop2.1["services"][1]["state"], "stopped");
+    assert_eq!(after_stop2.1["services"][2]["state"], "running");
+
+    // Scale down 3 -> 1: excess slots removed, slot directories retained on disk.
+    runtime["replicas"] = json!(1);
+    let down = fixture
+        .request(
+            reqwest::Method::PUT,
+            &format!("/apps/id/{id}"),
+            json!({ "runtime": runtime }),
+        )
+        .await;
+    fixture.finish(down, "completed").await;
+    assert!(
+        slot3_dir.exists(),
+        "scale-down must retain slot directories on disk"
+    );
+    let after_down = fixture
+        .request(reqwest::Method::GET, &format!("/apps/id/{id}"), Value::Null)
+        .await;
+    assert_eq!(after_down.1["services"].as_array().unwrap().len(), 1);
+    assert_eq!(after_down.1["services"][0]["service"], "main");
 }

@@ -13,6 +13,73 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Environment variables injected per slot by the native supervisor.
+pub const SLOT_ENV_VARS: [&str; 4] = [
+    "SELF_HOST_SLOT",
+    "SELF_HOST_REPLICA_INDEX",
+    "SELF_HOST_REPLICAS",
+    "SELF_HOST_SLOT_DIR",
+];
+
+pub fn is_slot_variable(key: &str) -> bool {
+    SLOT_ENV_VARS.contains(&key)
+}
+
+/// The s6 service directory name for an Application slot.
+/// Single-replica Applications (`slot = None`) keep `<id>` unchanged for
+/// backwards compatibility; multi-replica Applications use `<id>-slot-<n>`.
+pub fn slot_service_id(application_id: &str, slot: Option<u32>) -> String {
+    match slot {
+        None => application_id.to_owned(),
+        Some(n) => format!("{application_id}-slot-{n}"),
+    }
+}
+
+/// Parses a service directory name belonging to `application_id`.
+/// Returns `Some(None)` for `<id>`, `Some(Some(n))` for `<id>-slot-<n>`,
+/// and `None` for any unrelated directory name.
+pub fn parse_slot_service_id(application_id: &str, service_name: &str) -> Option<Option<u32>> {
+    if service_name == application_id {
+        return Some(None);
+    }
+    let prefix = format!("{application_id}-slot-");
+    let rest = service_name.strip_prefix(&prefix)?;
+    if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let slot = rest.parse::<u32>().ok()?;
+    (slot >= 1).then_some(Some(slot))
+}
+
+/// Slot metadata variables injected into every slot process environment.
+pub fn slot_environment(slot: u32, replicas: u32, slot_dir: &Path) -> Vec<(String, String)> {
+    let slot_text = slot.to_string();
+    let replicas_text = replicas.to_string();
+    let dir_text = slot_dir.display().to_string();
+    vec![
+        ("SELF_HOST_SLOT".into(), slot_text.clone()),
+        ("SELF_HOST_REPLICA_INDEX".into(), slot_text),
+        ("SELF_HOST_REPLICAS".into(), replicas_text),
+        ("SELF_HOST_SLOT_DIR".into(), dir_text),
+    ]
+}
+
+fn validate_service_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        bail!("invalid native service id '{id}'");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceDefinition {
@@ -33,11 +100,56 @@ pub struct ServiceDefinition {
     pub readiness: Option<Vec<String>>,
     pub startup_timeout_ms: u64,
     pub stop_grace_ms: u64,
+    /// 1-based slot index when `replicas > 1`. `None` for single-replica apps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<u32>,
+    /// Total configured replicas for this Application (default 1 when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u32>,
+    /// Per-slot isolated state directory injected via `SELF_HOST_SLOT_DIR`.
+    /// Defaults to `working_dir` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_dir: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ServiceDefinition {
-    fn environment_fingerprint(&self) -> String {
+    pub fn service_id(&self) -> String {
+        slot_service_id(&self.application_id, self.slot)
+    }
+
+    pub fn effective_slot(&self) -> u32 {
+        self.slot.unwrap_or(1)
+    }
+
+    pub fn effective_replicas(&self) -> u32 {
+        self.replicas.unwrap_or(1).max(1)
+    }
+
+    pub fn effective_slot_dir(&self) -> &Path {
+        self.slot_dir.as_deref().unwrap_or(&self.working_dir)
+    }
+
+    /// Whether two definitions have the same runtime configuration, ignoring
+    /// `replicas` so scaling up/down does not restart healthy unchanged slots.
+    pub fn config_matches(&self, other: &Self) -> bool {
+        self.application_id == other.application_id
+            && self.slot == other.slot
+            && self.account == other.account
+            && self.command == other.command
+            && self.working_dir == other.working_dir
+            && self.effective_slot_dir() == other.effective_slot_dir()
+            && self.environment == other.environment
+            && self.limits == other.limits
+            && self.recipe == other.recipe
+            && self.git_build.as_ref().map(|b| &b.release)
+                == other.git_build.as_ref().map(|b| &b.release)
+            && self.readiness == other.readiness
+            && self.startup_timeout_ms == other.startup_timeout_ms
+            && self.stop_grace_ms == other.stop_grace_ms
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn environment_fingerprint(&self) -> String {
         use sha2::{Digest, Sha256};
         if let Some(build) = &self.git_build {
             format!(
@@ -51,15 +163,22 @@ impl ServiceDefinition {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn request(&self, command: Vec<String>, purpose: Purpose) -> Result<LaunchRequest> {
         let account = AccountName::parse(&self.account)?;
         let home = super::resolve(&account)?.home;
+        let mut environment = super::mise::environment(&home, &self.environment);
+        environment.extend(slot_environment(
+            self.effective_slot(),
+            self.effective_replicas(),
+            self.effective_slot_dir(),
+        ));
         Ok(LaunchRequest {
             application_id: self.application_id.clone(),
             account,
             command: super::mise::command_at(&home, &self.recipe, &self.working_dir, command),
             working_dir: self.working_dir.clone(),
-            environment: super::mise::environment(&home, &self.environment),
+            environment,
             limits: self.limits.clone(),
             purpose,
         })
@@ -75,11 +194,89 @@ struct StoredService {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotStatus {
+    pub slot: u32,
+    pub running: bool,
+    pub ready: bool,
+    pub intended_running: bool,
+    pub runner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub running: bool,
     pub ready: bool,
     pub intended_running: bool,
     pub runner_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<SlotStatus>,
+}
+
+impl ServiceStatus {
+    pub fn aggregate(slots: Vec<SlotStatus>) -> Self {
+        let intended_running = slots.iter().any(|s| s.intended_running);
+        let running = slots.iter().any(|s| s.running);
+        let ready = !slots.is_empty()
+            && intended_running
+            && slots
+                .iter()
+                .filter(|s| s.intended_running)
+                .all(|s| s.running && s.ready);
+        let runner_pid = slots.iter().find_map(|s| s.runner_pid);
+        let uptime_seconds = slots.iter().filter_map(|s| s.uptime_seconds).max();
+        let exit_code = slots.iter().find_map(|s| s.exit_code);
+        Self {
+            running,
+            ready,
+            intended_running,
+            runner_pid,
+            uptime_seconds,
+            exit_code,
+            slots,
+        }
+    }
+}
+
+/// Parses `s6-svstat -o up,ready,pid,updownfor,exitcode` output.
+pub fn parse_svstat(id: &str, text: &str, intended_running: bool) -> Result<ServiceStatus> {
+    let fields: Vec<_> = text.split_whitespace().collect();
+    if fields.len() != 5 {
+        bail!("unexpected s6-svstat response for Application {id}");
+    }
+    let running = fields[0] == "true";
+    let ready = running && fields[1] == "true";
+    let runner_pid = if running {
+        Some(fields[2].parse()?)
+    } else {
+        None
+    };
+    let uptime_seconds = if running {
+        fields[3].parse::<u64>().ok()
+    } else {
+        None
+    };
+    let exit_code = if !running {
+        fields[4].parse::<i64>().ok().filter(|code| *code >= 0)
+    } else {
+        None
+    };
+    Ok(ServiceStatus {
+        running,
+        ready,
+        intended_running,
+        runner_pid,
+        uptime_seconds,
+        exit_code,
+        slots: Vec::new(),
+    })
 }
 
 /// Connecting is read-only with respect to existing processes and intent.
@@ -232,9 +429,8 @@ pub(crate) mod host {
         let path = service.join("data/definition.json");
         protected(&path)?;
         let stored: StoredService = serde_json::from_slice(&fs::read(path)?)?;
-        if service.file_name().and_then(|p| p.to_str())
-            != Some(stored.definition.application_id.as_str())
-        {
+        let expected = stored.definition.service_id();
+        if service.file_name().and_then(|p| p.to_str()) != Some(expected.as_str()) {
             bail!("service directory does not match the Application id");
         }
         Ok(stored)
@@ -266,8 +462,13 @@ pub(crate) mod host {
     pub fn finish_service(service: &Path) -> Result<()> {
         let stored = read_service(service)?;
         let root = CgroupRoot::at(stored.cgroup_root).context("cgroup delegation unavailable; enable cpu, memory and pids for self-host-native.service")?;
-        root.application(&stored.definition.application_id)?
-            .kill(Duration::from_secs(5))?;
+        if let Some(slot) = stored.definition.slot {
+            root.slot(&stored.definition.application_id, slot)?
+                .kill(Duration::from_secs(5))?;
+        } else {
+            root.application(&stored.definition.application_id)?
+                .kill(Duration::from_secs(5))?;
+        }
         Ok(())
     }
 
@@ -327,8 +528,13 @@ pub(crate) mod host {
         // s6-setlock prevents simultaneous runners. Clean orphaned trees
         // before a new launch, including a previous SIGKILL or power loss.
         #[cfg(target_os = "linux")]
-        root.application(&definition.application_id)?
-            .kill(Duration::from_secs(5))?;
+        if let Some(slot) = definition.slot {
+            root.slot(&definition.application_id, slot)?
+                .kill(Duration::from_secs(5))?;
+        } else {
+            root.application(&definition.application_id)?
+                .kill(Duration::from_secs(5))?;
+        }
         STOP.store(false, Ordering::SeqCst);
         // SAFETY: handler only sets a lock-free atomic. No allocation or IO.
         unsafe {
@@ -346,7 +552,11 @@ pub(crate) mod host {
         require_environment(service, definition)?;
         let request = definition.request(definition.command.clone(), Purpose::Main)?;
         #[cfg(target_os = "linux")]
-        let launched = super::super::launch(&root, &request);
+        let launched = if let Some(slot) = definition.slot {
+            super::super::launch::launch_slot(&root, slot, &request)
+        } else {
+            super::super::launch(&root, &request)
+        };
         #[cfg(target_os = "macos")]
         let launched = super::super::launch(&request);
         let mut main = launched
@@ -451,7 +661,7 @@ pub(crate) mod host {
             .context("invalid service path")?
             .join("logs")
             .join(&definition.application_id);
-        protected(&logs)?;
+        directory(&logs, 0o700)?;
         let log_path = logs.join("recipe.log");
         write(&log_path, b"", 0o600)?;
         let log = OpenOptions::new()
@@ -588,8 +798,13 @@ impl Supervisor {
     #[cfg(target_os = "macos")]
     pub(crate) fn prepare_environment(&self, definition: &ServiceDefinition) -> Result<()> {
         use std::ffi::OsStr;
-        let service = self.service(&definition.application_id)?;
-        self.stop(&definition.application_id, Duration::from_secs(15))?;
+        let service_id = definition.service_id();
+        let service = self.service(&service_id)?;
+        let fingerprint = definition.environment_fingerprint();
+        if self.sync_environment_receipt(definition)? {
+            return Ok(());
+        }
+        self.stop(&service_id, Duration::from_secs(15))?;
         let preparing = service.join("data/preparing");
         if preparing.exists() {
             std::fs::remove_file(&preparing)?;
@@ -597,7 +812,8 @@ impl Supervisor {
         let receipt = service.join("data/recipe-sha256");
         if receipt.exists() {
             host::protected(&receipt)?;
-            if std::fs::read_to_string(&receipt)? == definition.environment_fingerprint() {
+            if std::fs::read_to_string(&receipt)? == fingerprint {
+                self.write_shared_receipt(&definition.application_id, &fingerprint)?;
                 return Ok(());
             }
             std::fs::remove_file(&receipt)?;
@@ -608,7 +824,7 @@ impl Supervisor {
         }
         host::write(&service.join("data/preparing"), b"", 0o600)?;
         // Keep the persistent down file. A reboot must not reapply setup.
-        self.change(&definition.application_id, false, Duration::from_secs(15))?;
+        self.change(&service_id, false, Duration::from_secs(15))?;
         host::run_tool("s6-svc", &[OsStr::new("-u"), service.as_os_str()])?;
         let result = host::run_tool(
             "s6-svwait",
@@ -619,15 +835,16 @@ impl Supervisor {
                 service.as_os_str(),
             ],
         );
-        self.stop(&definition.application_id, Duration::from_secs(15))?;
+        self.stop(&service_id, Duration::from_secs(15))?;
         std::fs::remove_file(service.join("data/preparing"))?;
         result?;
         if error.exists() {
             bail!("{}", std::fs::read_to_string(error)?);
         }
-        if std::fs::read_to_string(receipt)? != definition.environment_fingerprint() {
+        if std::fs::read_to_string(&receipt)? != fingerprint {
             bail!("native preparation did not complete");
         }
+        self.write_shared_receipt(&definition.application_id, &fingerprint)?;
         Ok(())
     }
     /// Reuses an existing supervision tree, including its running processes.
@@ -666,9 +883,7 @@ impl Supervisor {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn service(&self, id: &str) -> Result<PathBuf> {
-        super::account_name_for(id)?;
-        #[cfg(target_os = "linux")]
-        self.cgroup_root.application(id)?;
+        validate_service_id(id)?;
         Ok(self.root.join("services").join(id))
     }
 
@@ -677,21 +892,156 @@ impl Supervisor {
         Ok(self.cgroup_root.application(id)?)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn slot_cgroup(&self, id: &str, slot: u32) -> Result<super::ApplicationCgroup> {
+        Ok(self.cgroup_root.slot(id, slot)?)
+    }
+
+    /// Lists existing slot service directories for `application_id`:
+    /// `None` represents the single-replica `<id>` service, and `Some(k)`
+    /// represents `<id>-slot-<k>`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn list_slots(&self, application_id: &str) -> Result<Vec<Option<u32>>> {
+        validate_service_id(application_id)?;
+        let services = self.root.join("services");
+        if !services.exists() {
+            return Ok(Vec::new());
+        }
+        host::protected(&services)?;
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&services)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(slot) = parse_slot_service_id(application_id, &name) {
+                found.push(slot);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn read_definition(&self, service_id: &str) -> Result<Option<ServiceDefinition>> {
+        let service = self.service(service_id)?;
+        let path = service.join("data/definition.json");
+        if !path.exists() {
+            return Ok(None);
+        }
+        host::protected(&path)?;
+        let stored: StoredService = serde_json::from_slice(&std::fs::read(path)?)?;
+        Ok(Some(stored.definition))
+    }
+
+    /// Atomically refreshes `data/definition.json` without stopping a healthy
+    /// running slot (e.g. when `replicas` changed on scale-up/scale-down).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn update_definition_in_place(&self, definition: &ServiceDefinition) -> Result<()> {
+        let service_id = definition.service_id();
+        let service = self.service(&service_id)?;
+        host::protected(&service)?;
+        let stored = StoredService {
+            definition: definition.clone(),
+            #[cfg(target_os = "linux")]
+            cgroup_root: self.cgroup_root.path().into(),
+        };
+        host::write(
+            &service.join("data/definition.json"),
+            &serde_json::to_vec(&stored)?,
+            0o600,
+        )?;
+        #[cfg(target_os = "linux")]
+        if definition.slot.is_some() {
+            self.cgroup_root
+                .application(&definition.application_id)?
+                .update_limits(&definition.limits)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn write_shared_receipt(&self, application_id: &str, fingerprint: &str) -> Result<()> {
+        let receipts = self.root.join("receipts");
+        host::directory(&receipts, 0o700)?;
+        host::write(
+            &receipts.join(format!("{application_id}.sha256")),
+            fingerprint.as_bytes(),
+            0o600,
+        )
+    }
+
+    /// Checks whether the Application's environment fingerprint is already
+    /// satisfied (either in this slot or in the shared Application receipt),
+    /// and if so copies the receipt into this slot's service directory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn sync_environment_receipt(&self, definition: &ServiceDefinition) -> Result<bool> {
+        let service_id = definition.service_id();
+        let service = self.service(&service_id)?;
+        host::protected(&service.join("data"))?;
+        let fingerprint = definition.environment_fingerprint();
+        let slot_receipt = service.join("data/recipe-sha256");
+        if slot_receipt.exists() {
+            host::protected(&slot_receipt)?;
+            if std::fs::read_to_string(&slot_receipt)? == fingerprint {
+                self.write_shared_receipt(&definition.application_id, &fingerprint)?;
+                return Ok(true);
+            }
+        }
+        let shared = self
+            .root
+            .join("receipts")
+            .join(format!("{}.sha256", definition.application_id));
+        if shared.exists() {
+            host::protected(&shared)?;
+            if std::fs::read_to_string(&shared)? == fingerprint {
+                host::write(&slot_receipt, fingerprint.as_bytes(), 0o600)?;
+                return Ok(true);
+            }
+        }
+        // Check any existing sibling slot or single-replica receipt.
+        for existing in self.list_slots(&definition.application_id)? {
+            let sibling_id = slot_service_id(&definition.application_id, existing);
+            if sibling_id == service_id {
+                continue;
+            }
+            let sibling_receipt = self.service(&sibling_id)?.join("data/recipe-sha256");
+            if sibling_receipt.exists() {
+                host::protected(&sibling_receipt)?;
+                if std::fs::read_to_string(&sibling_receipt)? == fingerprint {
+                    self.write_shared_receipt(&definition.application_id, &fingerprint)?;
+                    host::write(&slot_receipt, fingerprint.as_bytes(), 0o600)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn remove_shared_receipt(&self, application_id: &str) {
+        let shared = self
+            .root
+            .join("receipts")
+            .join(format!("{application_id}.sha256"));
+        let _ = std::fs::remove_file(shared);
+    }
+
     /// The receipt and bounded log are in root-controlled service storage.
     /// Only the N1 child writes configuration or packages inside the home.
     #[cfg(target_os = "linux")]
     pub(crate) fn prepare_environment(&self, definition: &ServiceDefinition) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let service = self.service(&definition.application_id)?;
+        let service_id = definition.service_id();
+        let service = self.service(&service_id)?;
         host::protected(&service.join("data"))?;
         let receipt = service.join("data/recipe-sha256");
         let fingerprint = definition.environment_fingerprint();
+        if self.sync_environment_receipt(definition)? {
+            return Ok(());
+        }
         if receipt.exists() {
-            host::protected(&receipt)?;
-            if std::fs::read_to_string(&receipt)? == fingerprint {
-                return Ok(());
-            }
             std::fs::remove_file(&receipt)?;
         }
         // A daemon exit during a previous preparation must not strand its
@@ -700,7 +1050,7 @@ impl Supervisor {
             .application(&definition.application_id)?
             .kill(Duration::from_secs(5))?;
         let logs = self.root.join("logs").join(&definition.application_id);
-        host::protected(&logs)?;
+        host::directory(&logs, 0o700)?;
         let log_path = logs.join("recipe.log");
         host::write(&log_path, b"", 0o600)?;
         let mut log = std::fs::OpenOptions::new()
@@ -713,6 +1063,7 @@ impl Supervisor {
             writeln!(log, "\nNative environment preparation failed: {error:#}")?;
         } else {
             host::write(&receipt, fingerprint.as_bytes(), 0o600)?;
+            self.write_shared_receipt(&definition.application_id, &fingerprint)?;
         }
         result
     }
@@ -736,14 +1087,15 @@ impl Supervisor {
         }
         let services = self.root.join("services");
         host::directory(&services, 0o700)?;
-        let service = self.service(&definition.application_id)?;
+        let service_id = definition.service_id();
+        let service = self.service(&service_id)?;
         if service.exists() {
             bail!(
                 "Application already has a supervision definition; stop and replace it through the lifecycle adapter"
             );
         }
         // A dot directory is invisible to s6 until the complete tree is renamed.
-        let staging = services.join(format!(".{}", definition.application_id));
+        let staging = services.join(format!(".{service_id}"));
         host::directory(&staging, 0o700)?;
         host::directory(&staging.join("data"), 0o700)?;
         host::write(&staging.join("data/runner-lock"), b"", 0o600)?;
@@ -795,7 +1147,7 @@ impl Supervisor {
         host::write(&staging.join("flag-timeout-killpg"), b"", 0o600)?;
         host::directory(&staging.join("log"), 0o700)?;
         host::directory(&self.root.join("logs"), 0o700)?;
-        let logs = self.root.join("logs").join(&definition.application_id);
+        let logs = self.root.join("logs").join(&service_id);
         host::directory(&logs, 0o700)?;
         let logger = format!(
             "#!/bin/sh\numask 077\nexec {} -b n10 s1048576 T {}\n",
@@ -884,7 +1236,7 @@ impl Supervisor {
         let service = self.service(id)?;
         host::protected(&service)?;
         let output = std::process::Command::new(host::tool("s6-svstat")?)
-            .args(["-o", "up,ready,pid"])
+            .args(["-o", "up,ready,pid,updownfor,exitcode"])
             .arg(&service)
             .env_clear()
             .output()?;
@@ -892,22 +1244,7 @@ impl Supervisor {
             bail!("s6 cannot read Application {id}; check self-host-native.service");
         }
         let text = String::from_utf8(output.stdout)?;
-        let fields: Vec<_> = text.split_whitespace().collect();
-        if fields.len() != 3 {
-            bail!("unexpected s6-svstat response for Application {id}");
-        }
-        let running = fields[0] == "true";
-        let runner_pid = if running {
-            Some(fields[2].parse()?)
-        } else {
-            None
-        };
-        Ok(ServiceStatus {
-            running,
-            ready: fields[0] == "true" && fields[1] == "true",
-            intended_running: !service.join("down").exists(),
-            runner_pid,
-        })
+        parse_svstat(id, &text, !service.join("down").exists())
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -923,7 +1260,17 @@ impl Supervisor {
         // Preparation runs through N1 while s6 is down. A daemon crash can
         // leave that tree behind even though s6 has no runner to stop.
         #[cfg(target_os = "linux")]
-        self.cgroup_root.application(id)?.kill(timeout)?;
+        {
+            if let Ok(Some(def)) = self.read_definition(id)
+                && let Some(slot) = def.slot
+            {
+                self.cgroup_root
+                    .slot(&def.application_id, slot)?
+                    .kill(timeout)?;
+            } else {
+                self.cgroup_root.application(id)?.kill(timeout)?;
+            }
+        }
         Ok(())
     }
     pub fn restart(&self, id: &str, timeout: Duration) -> Result<()> {
@@ -946,8 +1293,9 @@ impl Supervisor {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn replace(&self, definition: &ServiceDefinition, timeout: Duration) -> Result<()> {
         definition.request(definition.command.clone(), Purpose::Main)?;
-        self.stop(&definition.application_id, timeout)?;
-        let service = self.service(&definition.application_id)?;
+        let service_id = definition.service_id();
+        self.stop(&service_id, timeout)?;
+        let service = self.service(&service_id)?;
         let stored = StoredService {
             definition: definition.clone(),
             #[cfg(target_os = "linux")]
@@ -1034,5 +1382,176 @@ mod tests {
             quote(Path::new("/root/a' $(touch no)")),
             "'/root/a'\\'' $(touch no)'"
         );
+    }
+
+    #[test]
+    fn slot_service_ids_preserve_legacy_single_replica_name() {
+        assert_eq!(slot_service_id("abc123", None), "abc123");
+        assert_eq!(slot_service_id("abc123", Some(1)), "abc123-slot-1");
+        assert_eq!(slot_service_id("abc123", Some(3)), "abc123-slot-3");
+
+        assert_eq!(parse_slot_service_id("abc123", "abc123"), Some(None));
+        assert_eq!(
+            parse_slot_service_id("abc123", "abc123-slot-1"),
+            Some(Some(1))
+        );
+        assert_eq!(
+            parse_slot_service_id("abc123", "abc123-slot-12"),
+            Some(Some(12))
+        );
+        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-0"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-01"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-foo"), None);
+        assert_eq!(parse_slot_service_id("abc123", "other-slot-1"), None);
+    }
+
+    #[test]
+    fn slot_environment_injects_all_metadata_vars() {
+        let env = slot_environment(
+            2,
+            4,
+            Path::new("/var/lib/self-host/native-data/app/slots/2"),
+        );
+        assert_eq!(
+            env,
+            vec![
+                ("SELF_HOST_SLOT".into(), "2".into()),
+                ("SELF_HOST_REPLICA_INDEX".into(), "2".into()),
+                ("SELF_HOST_REPLICAS".into(), "4".into()),
+                (
+                    "SELF_HOST_SLOT_DIR".into(),
+                    "/var/lib/self-host/native-data/app/slots/2".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn svstat_parses_running_and_stopped_with_pid_uptime_and_exit_code() {
+        let running = parse_svstat("app-slot-1", "true true 4242 185 -1\n", true).unwrap();
+        assert!(running.running);
+        assert!(running.ready);
+        assert!(running.intended_running);
+        assert_eq!(running.runner_pid, Some(4242));
+        assert_eq!(running.uptime_seconds, Some(185));
+        assert_eq!(running.exit_code, None);
+
+        let stopped = parse_svstat("app-slot-2", "false false -1 12 137\n", false).unwrap();
+        assert!(!stopped.running);
+        assert!(!stopped.ready);
+        assert!(!stopped.intended_running);
+        assert_eq!(stopped.runner_pid, None);
+        assert_eq!(stopped.uptime_seconds, None);
+        assert_eq!(stopped.exit_code, Some(137));
+    }
+
+    #[test]
+    fn aggregate_status_combines_slots() {
+        let all_up = ServiceStatus::aggregate(vec![
+            SlotStatus {
+                slot: 1,
+                running: true,
+                ready: true,
+                intended_running: true,
+                runner_pid: Some(100),
+                uptime_seconds: Some(30),
+                exit_code: None,
+            },
+            SlotStatus {
+                slot: 2,
+                running: true,
+                ready: true,
+                intended_running: true,
+                runner_pid: Some(200),
+                uptime_seconds: Some(50),
+                exit_code: None,
+            },
+        ]);
+        assert!(all_up.running);
+        assert!(all_up.ready);
+        assert!(all_up.intended_running);
+        assert_eq!(all_up.runner_pid, Some(100));
+        assert_eq!(all_up.uptime_seconds, Some(50));
+
+        // One slot intentionally stopped, one running & ready -> aggregate still ready
+        let partial = ServiceStatus::aggregate(vec![
+            SlotStatus {
+                slot: 1,
+                running: true,
+                ready: true,
+                intended_running: true,
+                runner_pid: Some(100),
+                uptime_seconds: Some(30),
+                exit_code: None,
+            },
+            SlotStatus {
+                slot: 2,
+                running: false,
+                ready: false,
+                intended_running: false,
+                runner_pid: None,
+                uptime_seconds: None,
+                exit_code: Some(0),
+            },
+        ]);
+        assert!(partial.running);
+        assert!(partial.ready);
+        assert!(partial.intended_running);
+
+        // One slot intended running but crashed -> aggregate not ready
+        let degraded = ServiceStatus::aggregate(vec![
+            SlotStatus {
+                slot: 1,
+                running: true,
+                ready: true,
+                intended_running: true,
+                runner_pid: Some(100),
+                uptime_seconds: Some(30),
+                exit_code: None,
+            },
+            SlotStatus {
+                slot: 2,
+                running: false,
+                ready: false,
+                intended_running: true,
+                runner_pid: None,
+                uptime_seconds: None,
+                exit_code: Some(1),
+            },
+        ]);
+        assert!(degraded.running);
+        assert!(!degraded.ready);
+        assert!(degraded.intended_running);
+    }
+
+    #[test]
+    fn config_matches_ignores_replica_count_changes() {
+        let mut a = ServiceDefinition {
+            application_id: "app".into(),
+            account: "sf-app-app".into(),
+            command: vec!["/bin/sleep".into(), "10".into()],
+            working_dir: PathBuf::from("/home/app/slots/1"),
+            environment: vec![("K".into(), "V".into())],
+            limits: ResourceLimits::NONE,
+            recipe: Default::default(),
+            git_build: None,
+            build_binary: None,
+            readiness: None,
+            startup_timeout_ms: 15000,
+            stop_grace_ms: 1000,
+            slot: Some(1),
+            replicas: Some(2),
+            slot_dir: Some(PathBuf::from("/home/app/slots/1")),
+        };
+        let mut b = a.clone();
+        b.replicas = Some(4);
+        assert!(a.config_matches(&b));
+
+        b.command.push("extra".into());
+        assert!(!a.config_matches(&b));
+
+        a.slot = None;
+        b.command.pop();
+        assert!(!a.config_matches(&b));
     }
 }

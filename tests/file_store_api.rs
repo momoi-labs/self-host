@@ -1036,13 +1036,17 @@ async fn a_restart_requeues_pending_tasks_and_fails_running_ones() {
             Work::RestartApplication {
                 id: id.clone(),
                 pull: false,
+                slot: None,
             },
         ),
         task(
             "event-pending",
             "stop",
             "pending",
-            Work::StopApplication { id: id.clone() },
+            Work::StopApplication {
+                id: id.clone(),
+                slot: None,
+            },
         ),
     ];
     // What the daemon had on file when it went down: both events and both
