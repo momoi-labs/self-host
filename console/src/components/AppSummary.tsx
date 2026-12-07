@@ -217,6 +217,7 @@ export function AppSummary({ app, apps, dnsSuffix, busy, reload, onOpenConfigura
               </> : main.image ? <Fact icon="box" label="Image" value={main.image} /> : null}
               {main.port ? <Fact icon="plug" label="Port" value={main.port} /> : null}
               {native ? <Fact icon="user" label="Account" value={native.account} /> : null}
+              {native && (native.replicas ?? 1) > 1 ? <Fact icon="layers" label="Replicas" value={String(native.replicas)} /> : null}
             </span>
           </DiagramNode>
           {/* What runs right now replaces the command the definition names. */}
@@ -254,6 +255,11 @@ export function AppSummary({ app, apps, dnsSuffix, busy, reload, onOpenConfigura
       </Diagram>
 
       <PaneGrid aria-label={`${app.name} summary`} defaultLayout={layout} onLayoutChange={saveLayout}>
+        {native && ((native.replicas ?? 1) > 1 || (app.services ?? []).some((s) => s.slot != null)) ? (
+          <GridPane id="slots" title="Slots" size={12} newRow frame="none" actions={edit}>
+            <NativeSlots app={app} busy={busy} reload={reload} />
+          </GridPane>
+        ) : null}
         {native ? (
           <GridPane id="start-command" title={native.worker ? "Worker or static site" : "Start command"} size={12} frame="none" actions={<>
             {app.git_build ? <Button size="sm" variant="ghost" disabled={busy} onClick={onRebuild}>Rebuild</Button> : null}
@@ -262,7 +268,7 @@ export function AppSummary({ app, apps, dnsSuffix, busy, reload, onOpenConfigura
           </>}>
             <Card><CardContent>
               <pre><code>{sourceOf(app)}</code></pre>
-              <p className="muted t-label">Runs as <code>{native.account}</code> in {native.working_dir || (app.git ? "the repository context" : "the Application home")}</p>
+              <p className="muted t-label">Runs as <code>{native.account}</code> in {native.working_dir || (app.git ? "the repository context" : "the Application home")}{(native.replicas ?? 1) > 1 ? ` across ${native.replicas} parallel slots` : ""}</p>
               {capabilities?.resource_limits ? <p className="muted t-label">{limitsOf(native.limits)}</p> : null}
             </CardContent></Card>
           </GridPane>
@@ -274,6 +280,11 @@ export function AppSummary({ app, apps, dnsSuffix, busy, reload, onOpenConfigura
             <Card><CardContent><WhatRuns app={app} /></CardContent></Card>
           </GridPane>
         )}
+        {native && ((native.replicas ?? 1) > 1 || (app.services ?? []).some((s) => s.slot != null)) ? (
+          <GridPane id="slots" title="Slots" size={12} newRow frame="none" actions={edit}>
+            <NativeSlots app={app} busy={busy} reload={reload} />
+          </GridPane>
+        ) : null}
         {native ? (
           <SearchPane id="packages" size={6} newRow title="Packages" noun="packages" action={edit} columns={["Package", "Version", "Options"]}
             rows={(native.recipe?.dependencies ?? []).map((dependency) => {
@@ -390,6 +401,92 @@ function AppLink({ app, id, onOpenApp }: { app?: App; id: string; onOpenApp: (id
   // A grant can name an Application that was renamed or is gone; the id still says which.
   if (!app) return <span className="mono muted">{id}</span>;
   return <Button size="sm" variant="ghost" className="btn-link" onClick={() => onOpenApp(app.id)}>{app.name}</Button>;
+}
+
+function formatUptime(seconds: number | null | undefined): string {
+  if (seconds == null) return "—";
+  if (seconds < 60) return `${seconds}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  return `${Math.floor(seconds / 86400)}d ${Math.floor((seconds % 86400) / 3600)}h`;
+}
+
+function slotTone(state: string, health?: string | null): "success" | "danger" | "neutral" {
+  if (state === "running" && health !== "unhealthy") return "success";
+  if (state === "failed" || health === "unhealthy") return "danger";
+  return "neutral";
+}
+
+function NativeSlots({ app, busy, reload }: { app: App; busy: boolean; reload: () => Promise<unknown> }) {
+  const notify = useToast();
+  const [acting, setActing] = useState<string | null>(null);
+  const slots = app.services ?? [];
+
+  async function act(slot: number, verb: "start" | "stop" | "restart") {
+    const key = `${slot}:${verb}`;
+    setActing(key);
+    try {
+      const response = await api(`/apps/id/${encodeURIComponent(app.id)}/${verb}?slot=${slot}`, { method: "POST" });
+      if (!response.ok) {
+        notify("danger", `Slot ${slot} ${verb} failed`, await failureOf(response));
+        return;
+      }
+      await reload();
+      notify("success", `Slot ${slot} ${verb} queued`);
+    } catch {
+      notify("danger", `Slot ${slot} ${verb} failed`);
+    } finally {
+      setActing(null);
+    }
+  }
+
+  return (
+    <TableFrame>
+      <div className="table-scroll">
+        <Table aria-label="Native slots">
+          <TableHeader>
+            <TableRow>
+              <TableHead scope="col">Slot</TableHead>
+              <TableHead scope="col">Status</TableHead>
+              <TableHead scope="col">PID</TableHead>
+              <TableHead scope="col">Uptime</TableHead>
+              <TableHead scope="col">Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {slots.map((entry, idx) => {
+              const slotNum = entry.slot ?? idx + 1;
+              const disabled = busy || acting !== null;
+              return (
+                <TableRow key={entry.service}>
+                  <TableCell><span className="mono">{entry.service}</span></TableCell>
+                  <TableCell>
+                    <StatusBadge tone={slotTone(entry.state, entry.health)}>
+                      {statusLabel(entry.state)}
+                    </StatusBadge>
+                  </TableCell>
+                  <TableCell><span className="mono">{entry.pid ?? "—"}</span></TableCell>
+                  <TableCell><span className="mono">{formatUptime(entry.uptime_seconds)}</span></TableCell>
+                  <TableCell>
+                    <div className="row">
+                      {entry.state === "running" ? (
+                        <>
+                          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void act(slotNum, "restart")}>Restart</Button>
+                          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void act(slotNum, "stop")}>Stop</Button>
+                        </>
+                      ) : (
+                        <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void act(slotNum, "start")}>Start</Button>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </div>
+    </TableFrame>
+  );
 }
 
 /** A native process tree's limits in one line; a limit that is not set is not one. */

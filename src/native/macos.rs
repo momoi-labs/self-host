@@ -34,12 +34,18 @@ enum Request {
     },
     Start {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     Stop {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     Restart {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
     Remove {
         id: String,
@@ -52,6 +58,8 @@ enum Request {
     },
     Logs {
         id: String,
+        #[serde(default)]
+        slot: Option<u32>,
     },
 }
 
@@ -59,17 +67,32 @@ impl Request {
     fn id(&self) -> &str {
         match self {
             Self::Deploy { record, .. } | Self::BuildGit { record, .. } => &record.id,
-            Self::Start { id }
-            | Self::Stop { id }
-            | Self::Restart { id }
+            Self::Start { id, .. }
+            | Self::Stop { id, .. }
+            | Self::Restart { id, .. }
             | Self::Remove { id, .. }
             | Self::Status { id }
-            | Self::Logs { id } => id,
+            | Self::Logs { id, .. } => id,
+        }
+    }
+
+    fn slot(&self) -> Option<u32> {
+        match self {
+            Self::Start { slot, .. }
+            | Self::Stop { slot, .. }
+            | Self::Restart { slot, .. }
+            | Self::Logs { slot, .. } => *slot,
+            _ => None,
         }
     }
 
     fn validate(&mut self) -> Result<()> {
         validate_id(self.id())?;
+        if let Some(slot) = self.slot()
+            && (slot == 0 || slot > super::lifecycle::MAX_REPLICAS)
+        {
+            bail!("invalid native slot index");
+        }
         if let Self::Deploy {
             record,
             environment,
@@ -221,23 +244,26 @@ impl NativeRuntime for HelperRuntime {
         .await?;
         Ok(())
     }
-    async fn start(&self, record: &ApplicationRecord) -> Result<()> {
+    async fn start(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
         Self::call(Request::Start {
             id: record.id.clone(),
+            slot,
         })
         .await?;
         Ok(())
     }
-    async fn stop(&self, record: &ApplicationRecord) -> Result<()> {
+    async fn stop(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
         Self::call(Request::Stop {
             id: record.id.clone(),
+            slot,
         })
         .await?;
         Ok(())
     }
-    async fn restart(&self, record: &ApplicationRecord) -> Result<()> {
+    async fn restart(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
         Self::call(Request::Restart {
             id: record.id.clone(),
+            slot,
         })
         .await?;
         Ok(())
@@ -261,9 +287,11 @@ impl NativeRuntime for HelperRuntime {
     async fn logs(
         &self,
         record: &ApplicationRecord,
+        slot: Option<u32>,
     ) -> Result<tokio::sync::mpsc::Receiver<String>> {
         let mut child = Self::spawn(&Request::Logs {
             id: record.id.clone(),
+            slot,
         })
         .await?;
         let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
@@ -390,16 +418,16 @@ pub async fn control() -> Result<()> {
         host::protected(&record_path)?;
         let record: ApplicationRecord = serde_json::from_slice(&std::fs::read(&record_path)?)?;
         match request {
-            Request::Start { .. } => runtime.start(&record).await?,
-            Request::Stop { .. } => runtime.stop(&record).await?,
-            Request::Restart { .. } => runtime.restart(&record).await?,
+            Request::Start { slot, .. } => runtime.start(&record, slot).await?,
+            Request::Stop { slot, .. } => runtime.stop(&record, slot).await?,
+            Request::Restart { slot, .. } => runtime.restart(&record, slot).await?,
             Request::Remove { delete_data, .. } => {
                 runtime.remove(&record, delete_data).await?;
                 std::fs::remove_file(&record_path)?;
             }
             Request::Status { .. } => return Ok(Some(runtime.status(&record).await?)),
-            Request::Logs { .. } => {
-                let mut receiver = runtime.logs(&record).await?;
+            Request::Logs { slot, .. } => {
+                let mut receiver = runtime.logs(&record, slot).await?;
                 write_reply(&Reply { error: None, status: None }).await?;
                 let mut stdout = tokio::io::stdout();
                 loop {

@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 #[cfg(not(target_os = "macos"))]
 use super::CgroupRoot;
 use super::account_name_for;
-use super::supervision::{ServiceDefinition, ServiceStatus, Supervisor};
+use super::supervision::{
+    ServiceDefinition, ServiceStatus, SlotStatus, Supervisor, slot_service_id,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{AccountName, ProvisionRequest, provision};
 use crate::apps::{self, ApplicationRecord, DeployError};
@@ -20,6 +22,151 @@ use crate::store::{NativeDefinition, Publication, Runtime, StateStore};
 
 const STARTUP: Duration = Duration::from_secs(15);
 const STOP: Duration = Duration::from_secs(15);
+pub const MAX_REPLICAS: u32 = 64;
+
+/// Desired s6 slot keys for an Application with `replicas`:
+/// - `replicas == 1`: `[None]` (keeps legacy `<id>` service directory unchanged)
+/// - `replicas > 1`: `[Some(1), ..., Some(replicas)]` (`<id>-slot-1..N`)
+pub fn desired_slots(replicas: u32) -> Vec<Option<u32>> {
+    if replicas <= 1 {
+        vec![None]
+    } else {
+        (1..=replicas).map(Some).collect()
+    }
+}
+
+/// Computes `(working_dir, slot_dir)` for a slot of a native Application.
+/// - `replicas <= 1`: `(base_working_dir, base_working_dir)` (backwards-compatible)
+/// - `replicas > 1` and non-Git: `(<base>/slots/<slot>, <base>/slots/<slot>)`
+/// - `replicas > 1` and Git: `(<release working_dir>, <home>/slots/<slot>)`
+pub fn slot_paths(
+    home: &Path,
+    base_working_dir: &Path,
+    is_git: bool,
+    replicas: u32,
+    slot: Option<u32>,
+) -> (PathBuf, PathBuf) {
+    match (replicas > 1, slot) {
+        (true, Some(k)) => {
+            let state_base = if is_git { home } else { base_working_dir };
+            let slot_dir = state_base.join("slots").join(k.to_string());
+            if is_git {
+                (base_working_dir.to_path_buf(), slot_dir)
+            } else {
+                (slot_dir.clone(), slot_dir)
+            }
+        }
+        _ => (
+            base_working_dir.to_path_buf(),
+            base_working_dir.to_path_buf(),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcilePlan {
+    /// Existing services not in `desired`, ordered highest-slot first.
+    pub remove: Vec<Option<u32>>,
+    /// Existing services in `desired` whose config is unchanged (no restart).
+    pub keep_in_place: Vec<Option<u32>>,
+    /// Existing services in `desired` whose config changed (stop + replace).
+    pub replace: Vec<Option<u32>>,
+    /// New services in `desired` not yet created (prepare + start).
+    pub prepare: Vec<Option<u32>>,
+}
+
+/// Computes a deterministic reconciliation plan between existing and desired
+/// slot service keys. Scaling `2 -> 4` or `4 -> 2` keeps existing healthy
+/// slots in `keep_in_place` so they are never restarted.
+pub fn plan_reconcile(
+    existing: &[Option<u32>],
+    desired: &[Option<u32>],
+    unchanged: impl Fn(Option<u32>) -> bool,
+) -> ReconcilePlan {
+    let mut remove: Vec<Option<u32>> = existing
+        .iter()
+        .copied()
+        .filter(|slot| !desired.contains(slot))
+        .collect();
+    remove.sort();
+    remove.reverse();
+    let mut keep_in_place = Vec::new();
+    let mut replace = Vec::new();
+    let mut prepare = Vec::new();
+    for &slot in desired {
+        if !existing.contains(&slot) {
+            prepare.push(slot);
+        } else if unchanged(slot) {
+            keep_in_place.push(slot);
+        } else {
+            replace.push(slot);
+        }
+    }
+    ReconcilePlan {
+        remove,
+        keep_in_place,
+        replace,
+        prepare,
+    }
+}
+
+/// Validates an optional 1-based slot target against a native Application's
+/// configured replica count, returning the effective replica count.
+pub fn validate_slot_target(record: &ApplicationRecord, slot: Option<u32>) -> Result<u32> {
+    let replicas = match &record.runtime {
+        Runtime::Native(def) => def.replicas.max(1),
+        _ => bail!("slot targeting is only supported for native Applications"),
+    };
+    if let Some(target) = slot
+        && (target == 0 || target > replicas)
+    {
+        bail!("slot {target} is out of range for replicas = {replicas}");
+    }
+    Ok(replicas)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn target_service_ids(record: &ApplicationRecord, slot: Option<u32>) -> Result<Vec<(u32, String)>> {
+    let replicas = validate_slot_target(record, slot)?;
+    if let Some(k) = slot {
+        let key = if replicas <= 1 { None } else { Some(k) };
+        return Ok(vec![(k, slot_service_id(&record.id, key))]);
+    }
+    if replicas <= 1 {
+        Ok(vec![(1, record.id.clone())])
+    } else {
+        Ok((1..=replicas)
+            .map(|k| (k, slot_service_id(&record.id, Some(k))))
+            .collect())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ensure_slot_dir(home: &Path, slot_dir: &Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let slots_parent = slot_dir.parent().context("slot directory has no parent")?;
+    for dir in [slots_parent, slot_dir] {
+        if dir.exists() {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!(
+                    "native slot directory must be a real directory, never a symlink: {}",
+                    dir.display()
+                );
+            }
+        } else {
+            std::fs::create_dir(dir)?;
+            std::os::unix::fs::chown(dir, Some(uid), Some(gid))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+        }
+    }
+    let canonical = std::fs::canonicalize(slot_dir)?;
+    let canonical_home = std::fs::canonicalize(home)?;
+    if !canonical.starts_with(&canonical_home) {
+        bail!("native slot directory resolves outside the Application data home");
+    }
+    Ok(())
+}
 
 /// Every implementation runs commands through N1/N2. The API can inject this
 /// boundary without making Docker pretend to be a native process supervisor.
@@ -43,14 +190,18 @@ pub trait NativeRuntime: Send + Sync {
     ) -> Result<()> {
         bail!("native Git builds are unavailable on this Host")
     }
-    async fn start(&self, record: &ApplicationRecord) -> Result<()>;
-    async fn stop(&self, record: &ApplicationRecord) -> Result<()>;
-    async fn restart(&self, record: &ApplicationRecord) -> Result<()>;
+    async fn start(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()>;
+    async fn stop(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()>;
+    async fn restart(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()>;
     /// Retires the Application's service and account. Its home stays,
     /// root-owned, unless `delete_data` asks for it to go too.
     async fn remove(&self, record: &ApplicationRecord, delete_data: bool) -> Result<()>;
     async fn status(&self, record: &ApplicationRecord) -> Result<ServiceStatus>;
-    async fn logs(&self, record: &ApplicationRecord) -> Result<mpsc::Receiver<String>>;
+    async fn logs(
+        &self,
+        record: &ApplicationRecord,
+        slot: Option<u32>,
+    ) -> Result<mpsc::Receiver<String>>;
     async fn open_terminal(
         &self,
         _: &ApplicationRecord,
@@ -243,6 +394,9 @@ impl S6Runtime {
             readiness: None,
             startup_timeout_ms: STARTUP.as_millis() as u64,
             stop_grace_ms: 1000,
+            slot: None,
+            replicas: Some(definition.replicas.max(1)),
+            slot_dir: None,
         })
     }
 
@@ -251,12 +405,17 @@ impl S6Runtime {
         bail!("native Applications require Linux or macOS")
     }
 
-    fn start_checked(&self, supervisor: &Supervisor, record: &ApplicationRecord) -> Result<()> {
+    fn start_checked_service(
+        &self,
+        supervisor: &Supervisor,
+        record: &ApplicationRecord,
+        service_id: &str,
+    ) -> Result<()> {
         let result = supervisor
-            .start(&record.id, STARTUP)
+            .start(service_id, STARTUP)
             .and_then(|_| self.wait_for_web(record));
         if result.is_err() {
-            let _ = supervisor.stop(&record.id, STOP);
+            let _ = supervisor.stop(service_id, STOP);
         }
         result
     }
@@ -422,41 +581,181 @@ impl NativeRuntime for S6Runtime {
         let record = record.clone();
         self.blocking(move |runtime| {
             let supervisor = runtime.supervisor()?;
-            let service = runtime.setup(&record, env)?;
-            if supervisor.exists(&record.id)? {
-                supervisor.replace(&service, STOP)?;
+            let base = runtime.setup(&record, env)?;
+            let def = definition(&record)?;
+            let replicas = def.replicas.max(1);
+            let home = runtime.home(&record.id)?;
+            let desired = desired_slots(replicas);
+            let existing = supervisor.list_slots(&record.id)?;
+            let is_git = record.git.is_some();
+
+            let build_slot_def = |slot: Option<u32>| -> ServiceDefinition {
+                let (working_dir, slot_dir) =
+                    slot_paths(&home, &base.working_dir, is_git, replicas, slot);
+                let mut d = base.clone();
+                d.slot = slot;
+                d.replicas = Some(replicas);
+                d.working_dir = working_dir;
+                d.slot_dir = Some(slot_dir);
+                d
+            };
+
+            // Determine whether the environment recipe is already satisfied so
+            // scaling up/down never stops healthy slots to re-run mise setup.
+            let recipe_satisfied = if base.recipe.is_empty() {
+                true
             } else {
-                supervisor.prepare(&service)?;
+                let fingerprint = base.environment_fingerprint();
+                let shared = runtime
+                    .root
+                    .join("receipts")
+                    .join(format!("{}.sha256", record.id));
+                let shared_ok = shared.exists()
+                    && std::fs::read_to_string(&shared).ok().as_deref() == Some(&fingerprint);
+                shared_ok
+                    || existing.iter().any(|&slot| {
+                        let sid = slot_service_id(&record.id, slot);
+                        let p = runtime
+                            .root
+                            .join("services")
+                            .join(sid)
+                            .join("data/recipe-sha256");
+                        p.exists()
+                            && std::fs::read_to_string(&p).ok().as_deref() == Some(&fingerprint)
+                    })
+            };
+
+            if !recipe_satisfied {
+                for &slot in &existing {
+                    let sid = slot_service_id(&record.id, slot);
+                    supervisor.stop(&sid, STOP)?;
+                }
             }
-            supervisor.prepare_environment(&service)?;
-            let canonical = std::fs::canonicalize(&service.working_dir)
+
+            let plan = plan_reconcile(&existing, &desired, |slot| {
+                if !recipe_satisfied {
+                    return false;
+                }
+                let sid = slot_service_id(&record.id, slot);
+                let target = build_slot_def(slot);
+                supervisor
+                    .read_definition(&sid)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|stored| stored.config_matches(&target))
+            });
+
+            // 1. Gracefully stop and remove excess slot services. Slot
+            // directories stay on disk unless explicit data deletion runs.
+            for &slot in &plan.remove {
+                let sid = slot_service_id(&record.id, slot);
+                supervisor.remove(&sid, STOP)?;
+            }
+
+            // 2. Materialize new/changed slots and refresh replica metadata on
+            // kept slots without stopping healthy running processes.
+            for &slot in &plan.replace {
+                supervisor.replace(&build_slot_def(slot), STOP)?;
+            }
+            for &slot in &plan.prepare {
+                supervisor.prepare(&build_slot_def(slot))?;
+            }
+            for &slot in &plan.keep_in_place {
+                supervisor.update_definition_in_place(&build_slot_def(slot))?;
+            }
+
+            // 3. Apply environment recipe once (if needed) and sync receipt to
+            // every slot service directory.
+            if let Some(&first_slot) = desired.first() {
+                supervisor.prepare_environment(&build_slot_def(first_slot))?;
+            }
+            for &slot in desired.iter().skip(1) {
+                supervisor.sync_environment_receipt(&build_slot_def(slot))?;
+            }
+
+            // 4. Verify base working directory and materialize isolated per-slot
+            // directories owned by the Application Account.
+            let canonical = std::fs::canonicalize(&base.working_dir)
                 .context("native working directory does not exist after setup")?;
-            if !canonical.starts_with(runtime.home(&record.id)?) {
+            if !canonical.starts_with(&home) {
                 bail!("native working directory resolves outside the Application data home");
             }
-            if running {
-                runtime.start_checked(&supervisor, &record)?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if replicas > 1 {
+                let account = AccountName::parse(&def.account)?;
+                let identity = super::identity::resolve(&account)?;
+                for &slot in &desired {
+                    let (_, slot_dir) =
+                        slot_paths(&home, &base.working_dir, is_git, replicas, slot);
+                    ensure_slot_dir(&home, &slot_dir, identity.uid, identity.gid)?;
+                }
+            }
+
+            // 5. Reconcile run state: leave healthy unchanged slots running,
+            // start newly created/replaced/unhealthy slots when `running`.
+            for &slot in &desired {
+                let sid = slot_service_id(&record.id, slot);
+                if plan.keep_in_place.contains(&slot) {
+                    let current = supervisor.status(&sid)?;
+                    if running {
+                        if !(current.running && current.ready && current.intended_running) {
+                            runtime.start_checked_service(&supervisor, &record, &sid)?;
+                        }
+                    } else if current.running || current.intended_running {
+                        supervisor.stop(&sid, STOP)?;
+                    }
+                } else if running {
+                    runtime.start_checked_service(&supervisor, &record, &sid)?;
+                }
             }
             Ok(())
         })
         .await
     }
-    async fn start(&self, record: &ApplicationRecord) -> Result<()> {
-        let record = record.clone();
-        self.blocking(move |runtime| runtime.start_checked(&runtime.supervisor()?, &record))
-            .await
-    }
-    async fn stop(&self, record: &ApplicationRecord) -> Result<()> {
-        let record = record.clone();
-        self.blocking(move |runtime| runtime.supervisor()?.stop(&record.id, STOP))
-            .await
-    }
-    async fn restart(&self, record: &ApplicationRecord) -> Result<()> {
+    async fn start(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
         let record = record.clone();
         self.blocking(move |runtime| {
             let supervisor = runtime.supervisor()?;
-            supervisor.stop(&record.id, STOP)?;
-            runtime.start_checked(&supervisor, &record)
+            for (_, sid) in target_service_ids(&record, slot)? {
+                runtime.start_checked_service(&supervisor, &record, &sid)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+    async fn stop(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
+        let record = record.clone();
+        self.blocking(move |runtime| {
+            let supervisor = runtime.supervisor()?;
+            if slot.is_some() {
+                for (_, sid) in target_service_ids(&record, slot)? {
+                    supervisor.stop(&sid, STOP)?;
+                }
+            } else {
+                let existing = supervisor.list_slots(&record.id)?;
+                if existing.is_empty() {
+                    for (_, sid) in target_service_ids(&record, None)? {
+                        supervisor.stop(&sid, STOP)?;
+                    }
+                } else {
+                    for key in existing {
+                        supervisor.stop(&slot_service_id(&record.id, key), STOP)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+    async fn restart(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
+        let record = record.clone();
+        self.blocking(move |runtime| {
+            let supervisor = runtime.supervisor()?;
+            for (_, sid) in target_service_ids(&record, slot)? {
+                supervisor.stop(&sid, STOP)?;
+                runtime.start_checked_service(&supervisor, &record, &sid)?;
+            }
+            Ok(())
         })
         .await
     }
@@ -464,9 +763,13 @@ impl NativeRuntime for S6Runtime {
         let record = record.clone();
         self.blocking(move |runtime| {
             let supervisor = runtime.supervisor()?;
-            if supervisor.exists(&record.id)? {
-                supervisor.remove(&record.id, STOP)?;
+            for key in supervisor.list_slots(&record.id)? {
+                let sid = slot_service_id(&record.id, key);
+                if supervisor.exists(&sid)? {
+                    supervisor.remove(&sid, STOP)?;
+                }
             }
+            supervisor.remove_shared_receipt(&record.id);
             let builder = super::git::build_id(&record.id);
             if supervisor.exists(&builder)? {
                 supervisor.remove(&builder, STOP)?;
@@ -518,8 +821,11 @@ impl NativeRuntime for S6Runtime {
     }
     async fn status(&self, record: &ApplicationRecord) -> Result<ServiceStatus> {
         let record = record.clone();
-        self.blocking(move |runtime| runtime.supervisor()?.status(&record.id))
-            .await
+        self.blocking(move |runtime| {
+            let supervisor = runtime.supervisor()?;
+            status_for(&supervisor, &record)
+        })
+        .await
     }
     #[cfg(target_os = "linux")]
     async fn sample(
@@ -534,7 +840,7 @@ impl NativeRuntime for S6Runtime {
                 .samples
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native metrics lock failed"))?;
-            if !supervisor.status(&record.id)?.running {
+            if !cgroup.path().exists() || !status_for(&supervisor, &record)?.running {
                 samples.forget(&record.id);
                 return Ok(None);
             }
@@ -574,7 +880,8 @@ impl NativeRuntime for S6Runtime {
             let record = record.clone();
             self.blocking(move |runtime| {
                 let supervisor = runtime.supervisor()?;
-                if !supervisor.status(&record.id)?.running {
+                let current = status_for(&supervisor, &record)?;
+                if !current.running {
                     bail!("The Application is not running.");
                 }
                 let definition = definition(&record)?;
@@ -591,7 +898,17 @@ impl NativeRuntime for S6Runtime {
                 if !canonical.starts_with(runtime.home(&record.id)?) {
                     bail!("native working directory resolves outside the Application home");
                 }
-                let cgroup = supervisor.application_cgroup(&record.id)?;
+                let cgroup = if definition.replicas > 1 {
+                    let active_slot = current
+                        .slots
+                        .iter()
+                        .find(|s| s.running)
+                        .map(|s| s.slot)
+                        .unwrap_or(1);
+                    supervisor.slot_cgroup(&record.id, active_slot)?
+                } else {
+                    supervisor.application_cgroup(&record.id)?
+                };
                 super::terminal::open(
                     &cgroup,
                     super::LaunchRequest {
@@ -619,32 +936,67 @@ impl NativeRuntime for S6Runtime {
             bail!("native terminals run on Linux only")
         }
     }
-    async fn logs(&self, record: &ApplicationRecord) -> Result<mpsc::Receiver<String>> {
-        // Both files live in protected supervision storage. Preparation has
-        // its own bounded log so it is visible before the first main launch.
+    async fn logs(
+        &self,
+        record: &ApplicationRecord,
+        slot: Option<u32>,
+    ) -> Result<mpsc::Receiver<String>> {
+        // Files live in protected supervision storage. Preparation has its own
+        // bounded log so it is visible before the first main launch.
         let record = record.clone();
-        let path = self
+        let sources: Vec<(Option<String>, PathBuf)> = self
             .blocking(move |runtime| {
                 runtime.supervisor()?;
                 account_name_for(&record.id)?;
+                let replicas = validate_slot_target(&record, slot)?;
                 let logs = runtime.root.join("logs");
-                Ok(vec![
-                    logs.join(&record.id).join("recipe.log"),
-                    logs.join(&record.id).join("current"),
-                    logs.join(super::git::build_id(&record.id))
-                        .join("recipe.log"),
-                    logs.join(super::git::build_id(&record.id)).join("current"),
-                ])
+                let mut files = Vec::new();
+                if replicas <= 1 {
+                    files.push((None, logs.join(&record.id).join("recipe.log")));
+                    files.push((None, logs.join(&record.id).join("current")));
+                    files.push((
+                        None,
+                        logs.join(super::git::build_id(&record.id))
+                            .join("recipe.log"),
+                    ));
+                    files.push((
+                        None,
+                        logs.join(super::git::build_id(&record.id)).join("current"),
+                    ));
+                } else if let Some(k) = slot {
+                    let sid = slot_service_id(&record.id, Some(k));
+                    files.push((None, logs.join(sid).join("current")));
+                } else {
+                    files.push((
+                        Some("[setup] ".into()),
+                        logs.join(&record.id).join("recipe.log"),
+                    ));
+                    for k in 1..=replicas {
+                        let sid = slot_service_id(&record.id, Some(k));
+                        files.push((Some(format!("[slot-{k}] ")), logs.join(sid).join("current")));
+                    }
+                    files.push((
+                        Some("[build] ".into()),
+                        logs.join(super::git::build_id(&record.id))
+                            .join("recipe.log"),
+                    ));
+                    files.push((
+                        Some("[build] ".into()),
+                        logs.join(super::git::build_id(&record.id)).join("current"),
+                    ));
+                }
+                Ok(files)
             })
             .await?;
         let (sender, receiver) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut positions = [0usize; 4];
-            let mut identities = [0u64; 4];
-            let mut partials = [String::new(), String::new(), String::new(), String::new()];
+            let count = sources.len();
+            let mut positions = vec![0usize; count];
+            let mut identities = vec![0u64; count];
+            let mut partials = vec![String::new(); count];
             loop {
                 tokio::select! { _ = sender.closed() => break, _ = tokio::time::sleep(Duration::from_millis(100)) => () }
-                for (index, name) in path.iter().enumerate() {
+                for (index, (prefix, name)) in sources.iter().enumerate() {
                     use tokio::io::AsyncReadExt;
                     let Ok(mut file) = tokio::fs::File::open(name).await else {
                         continue;
@@ -673,8 +1025,12 @@ impl NativeRuntime for S6Runtime {
                     partial.push_str(&String::from_utf8_lossy(&bytes[*position..]));
                     *position = bytes.len();
                     while let Some(end) = partial.find('\n') {
-                        let line = partial[..end].to_owned();
+                        let raw = partial[..end].to_owned();
                         partial.drain(..=end);
+                        let line = match prefix {
+                            Some(p) => format!("{p}{raw}"),
+                            None => raw,
+                        };
                         if sender.send(line).await.is_err() {
                             return;
                         }
@@ -684,6 +1040,56 @@ impl NativeRuntime for S6Runtime {
         });
         Ok(receiver)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn status_for(supervisor: &Supervisor, record: &ApplicationRecord) -> Result<ServiceStatus> {
+    let replicas = definition(record)?.replicas.max(1);
+    if replicas <= 1 {
+        let mut status = supervisor.status(&record.id)?;
+        status.slots = vec![SlotStatus {
+            slot: 1,
+            running: status.running,
+            ready: status.ready,
+            intended_running: status.intended_running,
+            runner_pid: status.runner_pid,
+            uptime_seconds: status.uptime_seconds,
+            exit_code: status.exit_code,
+        }];
+        return Ok(status);
+    }
+    let mut slots = Vec::with_capacity(replicas as usize);
+    let mut observed_any = false;
+    for k in 1..=replicas {
+        let sid = slot_service_id(&record.id, Some(k));
+        if supervisor.exists(&sid)? {
+            let s = supervisor.status(&sid)?;
+            observed_any = true;
+            slots.push(SlotStatus {
+                slot: k,
+                running: s.running,
+                ready: s.ready,
+                intended_running: s.intended_running,
+                runner_pid: s.runner_pid,
+                uptime_seconds: s.uptime_seconds,
+                exit_code: s.exit_code,
+            });
+        } else {
+            slots.push(SlotStatus {
+                slot: k,
+                running: false,
+                ready: false,
+                intended_running: false,
+                runner_pid: None,
+                uptime_seconds: None,
+                exit_code: None,
+            });
+        }
+    }
+    if !observed_any {
+        bail!("s6 has no slot services for Application {}", record.id);
+    }
+    Ok(ServiceStatus::aggregate(slots))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -738,6 +1144,14 @@ pub fn validate_definition(
         (Publication::Unpublished, Some(_)) => {
             bail!("an unpublished native Application has no Web Target port")
         }
+    }
+    if definition.replicas < 1 || definition.replicas > MAX_REPLICAS {
+        bail!("native replicas must be between 1 and {MAX_REPLICAS}");
+    }
+    if definition.replicas > 1 && publication == Publication::Web {
+        bail!(
+            "native replicas > 1 requires an unpublished Application (a Web Target binds one loopback port)"
+        );
     }
     if definition.limits.cpu_percent == Some(0)
         || definition.limits.memory_bytes == Some(0)
@@ -828,6 +1242,7 @@ pub fn validate_environment(env: &[(String, String)]) -> Result<()> {
             || value.contains('\0')
             || ["HOME", "USER", "LOGNAME"].contains(&key.as_str())
             || super::mise::reserved_variable(key)
+            || super::supervision::is_slot_variable(key)
         {
             bail!("invalid or reserved native Application Variable '{key}'");
         }
@@ -871,27 +1286,33 @@ pub async fn operate(
     routes: &dyn RouteStore,
     id: &str,
     action: &str,
+    slot: Option<u32>,
 ) -> Result<ApplicationRecord, DeployError> {
     let record = apps::get_application(store, id).await?;
-    routes.withdraw(id);
+    validate_slot_target(&record, slot)
+        .map_err(|error| DeployError::InvalidNative(error.to_string()))?;
+    if slot.is_none() {
+        routes.withdraw(id);
+    }
     let result = match action {
-        "start" => runtime.start(&record).await,
-        "stop" => runtime.stop(&record).await,
-        "restart" => runtime.restart(&record).await,
+        "start" => runtime.start(&record, slot).await,
+        "stop" => runtime.stop(&record, slot).await,
+        "restart" => runtime.restart(&record, slot).await,
         _ => unreachable!(),
     };
-    settle(
-        store,
-        routes,
-        &record,
-        result,
-        if action == "stop" {
-            apps::STATUS_STOPPED
-        } else {
-            apps::STATUS_RUNNING
-        },
-    )
-    .await
+    let next_status = if slot.is_some() && result.is_ok() {
+        match runtime.status(&record).await {
+            Ok(status) if !status.intended_running => apps::STATUS_STOPPED,
+            Ok(_) => apps::STATUS_RUNNING,
+            Err(_) if action == "stop" => apps::STATUS_STOPPED,
+            Err(_) => apps::STATUS_RUNNING,
+        }
+    } else if action == "stop" {
+        apps::STATUS_STOPPED
+    } else {
+        apps::STATUS_RUNNING
+    };
+    settle(store, routes, &record, result, next_status).await
 }
 
 async fn settle(
@@ -1020,7 +1441,10 @@ pub async fn reconcile(
             if !status.intended_running {
                 // A previous daemon may have died during non-root recipe
                 // preparation, outside the already-down s6 service.
-                runtime.stop(&record).await.map_err(DeployError::Native)?;
+                runtime
+                    .stop(&record, None)
+                    .await
+                    .map_err(DeployError::Native)?;
                 record.status = apps::STATUS_STOPPED.into();
                 record.last_error = None;
             } else if status.running && status.ready {
@@ -1058,6 +1482,10 @@ pub async fn service_states(
     runtime: &dyn NativeRuntime,
     record: &ApplicationRecord,
 ) -> Vec<apps::ServiceState> {
+    let replicas = match &record.runtime {
+        Runtime::Native(def) => def.replicas.max(1),
+        _ => 1,
+    };
     let status = match runtime.status(record).await {
         Ok(status) => status,
         Err(error) => {
@@ -1068,17 +1496,56 @@ pub async fn service_states(
                 exit_code: None,
                 restarts: None,
                 health: Some(format!("native supervision unavailable: {error:#}")),
+                slot: None,
+                pid: None,
+                uptime_seconds: None,
             }];
         }
     };
-    vec![apps::ServiceState {
-        service: SERVICE.into(),
-        container: String::new(),
-        state: if status.running { "running" } else { "exited" }.into(),
-        exit_code: None,
-        restarts: None,
-        health: Some(if status.ready { "healthy" } else { "unhealthy" }.into()),
-    }]
+    if replicas <= 1 {
+        return vec![apps::ServiceState {
+            service: SERVICE.into(),
+            container: String::new(),
+            state: if status.running { "running" } else { "exited" }.into(),
+            exit_code: status.exit_code,
+            restarts: None,
+            health: Some(if status.ready { "healthy" } else { "unhealthy" }.into()),
+            slot: None,
+            pid: status.runner_pid,
+            uptime_seconds: status.uptime_seconds,
+        }];
+    }
+    status
+        .slots
+        .into_iter()
+        .map(|slot| {
+            let state = if slot.running {
+                "running"
+            } else if !slot.intended_running {
+                "stopped"
+            } else {
+                "failed"
+            };
+            let health = if slot.running && slot.ready {
+                Some("healthy".into())
+            } else if !slot.intended_running {
+                None
+            } else {
+                Some("unhealthy".into())
+            };
+            apps::ServiceState {
+                service: format!("slot-{}", slot.slot),
+                container: String::new(),
+                state: state.into(),
+                exit_code: slot.exit_code,
+                restarts: None,
+                health,
+                slot: Some(slot.slot),
+                pid: slot.runner_pid,
+                uptime_seconds: slot.uptime_seconds,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1131,6 +1598,7 @@ mod tests {
                 worker: None,
                 working_dir: None,
                 port: None,
+                replicas: 1,
                 recipe: Default::default(),
                 limits,
             };
@@ -1150,6 +1618,7 @@ mod tests {
             worker: None,
             working_dir: None,
             port: None,
+            replicas: 1,
             limits: Default::default(),
             recipe: Default::default(),
         }
@@ -1199,10 +1668,102 @@ mod tests {
             "MISE_AUTO_INSTALL",
             "XDG_CONFIG_HOME",
             "CARGO_HOME",
+            "SELF_HOST_SLOT",
+            "SELF_HOST_REPLICA_INDEX",
+            "SELF_HOST_REPLICAS",
+            "SELF_HOST_SLOT_DIR",
         ] {
             assert!(validate_environment(&[(key.into(), "value".into())]).is_err());
         }
         validate_environment(&[("SYNTHETIC".into(), "value".into())]).unwrap();
+    }
+
+    #[test]
+    fn replicas_validation_enforces_bounds_and_unpublished_publication() {
+        let mut definition = spec();
+        definition.replicas = 0;
+        assert!(
+            validate_definition("synthetic", &mut definition, Publication::Unpublished).is_err()
+        );
+
+        definition.replicas = MAX_REPLICAS + 1;
+        assert!(
+            validate_definition("synthetic", &mut definition, Publication::Unpublished).is_err()
+        );
+
+        definition.replicas = 3;
+        validate_definition("synthetic", &mut definition, Publication::Unpublished).unwrap();
+
+        definition.port = Some(8080);
+        assert!(validate_definition("synthetic", &mut definition, Publication::Web).is_err());
+
+        definition.replicas = 1;
+        validate_definition("synthetic", &mut definition, Publication::Web).unwrap();
+    }
+
+    #[test]
+    fn slot_paths_keep_legacy_workdir_for_single_replica_and_isolate_slots_for_multi() {
+        let home = Path::new("/var/lib/self-host/native-data/app");
+        let workdir = Path::new("/var/lib/self-host/native-data/app/runner");
+
+        assert_eq!(
+            slot_paths(home, workdir, false, 1, None),
+            (workdir.to_path_buf(), workdir.to_path_buf())
+        );
+        assert_eq!(
+            slot_paths(home, workdir, false, 3, Some(1)),
+            (workdir.join("slots/1"), workdir.join("slots/1"))
+        );
+        assert_eq!(
+            slot_paths(home, workdir, false, 3, Some(2)),
+            (workdir.join("slots/2"), workdir.join("slots/2"))
+        );
+        // Git releases keep working_dir on the release checkout and put persistent slot state in home/slots/<n>.
+        let release = home.join(".self-host/releases/deadbeef");
+        assert_eq!(
+            slot_paths(home, &release, true, 3, Some(2)),
+            (release.clone(), home.join("slots/2"))
+        );
+    }
+
+    #[test]
+    fn reconcile_plan_scales_up_and_down_without_restarting_healthy_slots() {
+        // Scale 2 -> 4 with unchanged config: keep 1 & 2, prepare only 3 & 4
+        let up = plan_reconcile(&[Some(1), Some(2)], &desired_slots(4), |_| true);
+        assert!(up.remove.is_empty());
+        assert_eq!(up.keep_in_place, vec![Some(1), Some(2)]);
+        assert!(up.replace.is_empty());
+        assert_eq!(up.prepare, vec![Some(3), Some(4)]);
+
+        // Scale 4 -> 2 with unchanged config: remove 4 then 3, keep 1 & 2
+        let down = plan_reconcile(
+            &[Some(1), Some(2), Some(3), Some(4)],
+            &desired_slots(2),
+            |_| true,
+        );
+        assert_eq!(down.remove, vec![Some(4), Some(3)]);
+        assert_eq!(down.keep_in_place, vec![Some(1), Some(2)]);
+        assert!(down.replace.is_empty());
+        assert!(down.prepare.is_empty());
+
+        // Transition 1 -> 3: remove legacy None, prepare 1..=3
+        let from_one = plan_reconcile(&[None], &desired_slots(3), |_| true);
+        assert_eq!(from_one.remove, vec![None]);
+        assert!(from_one.keep_in_place.is_empty());
+        assert_eq!(from_one.prepare, vec![Some(1), Some(2), Some(3)]);
+
+        // Transition 3 -> 1: remove 3, 2, 1, prepare legacy None
+        let to_one = plan_reconcile(&[Some(1), Some(2), Some(3)], &desired_slots(1), |_| true);
+        assert_eq!(to_one.remove, vec![Some(3), Some(2), Some(1)]);
+        assert!(to_one.keep_in_place.is_empty());
+        assert_eq!(to_one.prepare, vec![None]);
+
+        // Config change at replicas = 2: replace both slots
+        let changed = plan_reconcile(&[Some(1), Some(2)], &desired_slots(2), |_| false);
+        assert!(changed.remove.is_empty());
+        assert!(changed.keep_in_place.is_empty());
+        assert_eq!(changed.replace, vec![Some(1), Some(2)]);
+        assert!(changed.prepare.is_empty());
     }
 
     #[tokio::test]

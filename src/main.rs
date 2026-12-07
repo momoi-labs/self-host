@@ -188,6 +188,9 @@ enum Command {
     Logs {
         /// Application name
         app: String,
+        /// Optional 1-based slot index for a native Application
+        #[arg(long)]
+        slot: Option<u32>,
     },
     /// Remove what removed Applications left behind: volumes, directories,
     /// images and deployment history no existing Application uses
@@ -225,6 +228,7 @@ enum AccountCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum AppsCommand {
     /// Deploy an Application from a Docker image or local build path
     Add {
@@ -265,23 +269,59 @@ enum AppsCommand {
             help = "SHA-256 fingerprint of the https upstream's certificate, trusted instead of a CA"
         )]
         pin: Option<String>,
+        /// Native process argv (repeatable, e.g. --native-command /bin/sh --native-command -c --native-command '...')
+        #[arg(long = "native-command", allow_hyphen_values = true)]
+        native_command: Vec<String>,
+        /// Working directory relative to the native Application Account home
+        #[arg(long, requires = "native_command")]
+        working_dir: Option<String>,
+        /// Number of parallel native slots (default 1, min 1; > 1 requires --unpublished)
+        #[arg(long, requires = "native_command", default_value_t = 1)]
+        replicas: u32,
+        /// Loopback port on 127.0.0.1 for a published native Application
+        #[arg(long, requires = "native_command")]
+        native_port: Option<u16>,
+        /// Deploy without a Hostname, DNS Record, or proxy route (e.g. a worker)
+        #[arg(long)]
+        unpublished: bool,
     },
     /// List Applications
     List,
-    /// Start a stopped Application
+    /// Show an Application's aggregate status and per-slot/service states
+    Status {
+        /// Application name
+        name: String,
+    },
+    /// Scale a native Application's parallel slot count
+    Scale {
+        /// Application name
+        name: String,
+        /// Desired number of parallel slots (min 1)
+        replicas: u32,
+    },
+    /// Start a stopped Application (or one native slot)
     Start {
         /// Application name
         name: String,
+        /// Optional 1-based slot index for a native Application
+        #[arg(long)]
+        slot: Option<u32>,
     },
-    /// Stop an Application; it stays stopped until started again
+    /// Stop an Application (or one native slot); it stays stopped until started again
     Stop {
         /// Application name
         name: String,
+        /// Optional 1-based slot index for a native Application
+        #[arg(long)]
+        slot: Option<u32>,
     },
-    /// Restart an Application's containers
+    /// Restart an Application's containers or native slots
     Restart {
         /// Application name
         name: String,
+        /// Optional 1-based slot index for a native Application
+        #[arg(long)]
+        slot: Option<u32>,
     },
     /// Remove an Application and clean Docker resources
     Remove {
@@ -465,8 +505,8 @@ async fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Command::Logs { app }) => {
-            if let Err(e) = run_logs_command(&app).await {
+        Some(Command::Logs { app, slot }) => {
+            if let Err(e) = run_logs_command(&app, slot).await {
                 eprintln!("Error: {e:?}");
                 std::process::exit(1);
             }
@@ -1193,6 +1233,11 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
             aliases,
             upstream,
             pin,
+            native_command,
+            working_dir,
+            replicas,
+            native_port,
+            unpublished,
         } => {
             let image = image.unwrap_or_default();
             let path = path.unwrap_or_default();
@@ -1201,31 +1246,57 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("failed to read {file}: {e}"))?,
                 None => String::new(),
             };
+            let is_native = !native_command.is_empty();
 
             let given = [
                 !image.is_empty(),
                 !path.is_empty(),
                 !compose.is_empty(),
                 upstream.is_some(),
+                is_native,
             ]
             .into_iter()
             .filter(|given| *given)
             .count();
             if given != 1 {
                 return Err(anyhow::anyhow!(
-                    "One of --image, --path, --compose-file or --upstream is required for deploy."
+                    "One of --image, --path, --compose-file, --upstream or --native-command is required for deploy."
                 ));
             }
 
-            let mut body = match &upstream {
-                Some(upstream) => serde_json::json!({
+            let mut body = if is_native {
+                let mut runtime = serde_json::json!({
+                    "kind": "native",
+                    "command": native_command,
+                    "replicas": replicas,
+                });
+                if let Some(dir) = &working_dir {
+                    runtime["working_dir"] = serde_json::json!(dir);
+                }
+                if let Some(port) = native_port {
+                    runtime["port"] = serde_json::json!(port);
+                }
+                serde_json::json!({
                     "name": name,
-                    "runtime": { "kind": "external", "upstream": upstream, "pin": pin },
-                }),
-                None => serde_json::json!({
-                    "name": name, "image": image, "path": path, "compose": compose
-                }),
+                    "runtime": runtime,
+                    "publication": {
+                        "kind": if unpublished || native_port.is_none() { "unpublished" } else { "web" }
+                    },
+                })
+            } else {
+                match &upstream {
+                    Some(upstream) => serde_json::json!({
+                        "name": name,
+                        "runtime": { "kind": "external", "upstream": upstream, "pin": pin },
+                    }),
+                    None => serde_json::json!({
+                        "name": name, "image": image, "path": path, "compose": compose
+                    }),
+                }
             };
+            if unpublished && !is_native {
+                body["publication"] = serde_json::json!({ "kind": "unpublished" });
+            }
             if let Some(service) = &web_service {
                 body["web_service"] = serde_json::json!(service);
             }
@@ -1271,12 +1342,21 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
                 return Err(chain_from(report).context("Deploy failed"));
             }
 
-            println!(
-                "Deployed {} → https://{} ({})",
-                deployed["name"].as_str().unwrap_or(&name),
-                deployed["hostname"].as_str().unwrap_or("?"),
-                deployed["status"].as_str().unwrap_or("?")
-            );
+            let host = deployed["hostname"].as_str().unwrap_or("");
+            if host.is_empty() {
+                println!(
+                    "Deployed {} ({})",
+                    deployed["name"].as_str().unwrap_or(&name),
+                    deployed["status"].as_str().unwrap_or("?")
+                );
+            } else {
+                println!(
+                    "Deployed {} → https://{} ({})",
+                    deployed["name"].as_str().unwrap_or(&name),
+                    host,
+                    deployed["status"].as_str().unwrap_or("?")
+                );
+            }
             for alias in deployed["aliases"].as_array().unwrap_or(&vec![]) {
                 println!("  also at https://{}", alias.as_str().unwrap_or("?"));
             }
@@ -1308,9 +1388,81 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
                 );
             }
         }
-        AppsCommand::Start { name } => run_lifecycle(&config, &client, &name, "start").await?,
-        AppsCommand::Stop { name } => run_lifecycle(&config, &client, &name, "stop").await?,
-        AppsCommand::Restart { name } => run_lifecycle(&config, &client, &name, "restart").await?,
+        AppsCommand::Status { name } => {
+            let base = config.api_base_url.trim_end_matches('/');
+            let id = application_id(&config, &client, &name).await?;
+            let response = client
+                .get(format!("{base}/apps/id/{id}"))
+                .bearer_auth(&config.api_key)
+                .send()
+                .await?;
+            let status = response.status();
+            let body = response.text().await?;
+            if !status.is_success() {
+                return Err(api_error("Status failed", status, &body));
+            }
+            let app: serde_json::Value = serde_json::from_str(&body)?;
+            print_app_status(&name, &app);
+        }
+        AppsCommand::Scale { name, replicas } => {
+            let base = config.api_base_url.trim_end_matches('/');
+            let id = application_id(&config, &client, &name).await?;
+            let current_resp = client
+                .get(format!("{base}/apps/id/{id}"))
+                .bearer_auth(&config.api_key)
+                .send()
+                .await?;
+            let status = current_resp.status();
+            let current_body = current_resp.text().await?;
+            if !status.is_success() {
+                return Err(api_error("Scale failed", status, &current_body));
+            }
+            let current: serde_json::Value = serde_json::from_str(&current_body)?;
+            let mut runtime = current["runtime"]
+                .as_object()
+                .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("native"))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("scaling replicas is only supported for native Applications")
+                })?;
+            runtime.insert("replicas".into(), serde_json::json!(replicas));
+            let update = client
+                .put(format!("{base}/apps/id/{id}"))
+                .bearer_auth(&config.api_key)
+                .json(&serde_json::json!({ "runtime": runtime }))
+                .send()
+                .await?;
+            let status = update.status();
+            let update_body = update.text().await?;
+            if !status.is_success() {
+                return Err(api_error("Scale failed", status, &update_body));
+            }
+            let accepted: serde_json::Value = serde_json::from_str(&update_body)?;
+            if accepted["task_id"].as_str().is_some() {
+                let api = cli::Api {
+                    client: client.clone(),
+                    config: config.clone(),
+                };
+                cli::wait_for_task(&api, &accepted, "Scale failed").await?;
+            }
+            let after_resp = client
+                .get(format!("{base}/apps/id/{id}"))
+                .bearer_auth(&config.api_key)
+                .send()
+                .await?;
+            let after_body = after_resp.text().await?;
+            let after: serde_json::Value = serde_json::from_str(&after_body)?;
+            print_app_status(&name, &after);
+        }
+        AppsCommand::Start { name, slot } => {
+            run_lifecycle(&config, &client, &name, "start", slot).await?
+        }
+        AppsCommand::Stop { name, slot } => {
+            run_lifecycle(&config, &client, &name, "stop", slot).await?
+        }
+        AppsCommand::Restart { name, slot } => {
+            run_lifecycle(&config, &client, &name, "restart", slot).await?
+        }
         AppsCommand::Remove { name } => {
             let id = application_id(&config, &client, &name).await?;
             let url = format!(
@@ -1340,6 +1492,69 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn format_uptime(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m{}s", seconds / 60, seconds % 60)
+    } else if seconds < 86400 {
+        format!("{}h{}m", seconds / 3600, (seconds % 3600) / 60)
+    } else {
+        format!("{}d{}h", seconds / 86400, (seconds % 86400) / 3600)
+    }
+}
+
+fn print_app_status(name: &str, app: &serde_json::Value) {
+    let replicas = app["runtime"]["replicas"].as_u64();
+    if let Some(replicas) = replicas.filter(|r| *r > 1) {
+        println!(
+            "{name}: {} (replicas: {replicas})",
+            app["status"].as_str().unwrap_or("?")
+        );
+    } else {
+        println!("{name}: {}", app["status"].as_str().unwrap_or("?"));
+    }
+    let services = app["services"].as_array().cloned().unwrap_or_default();
+    if services.is_empty() {
+        return;
+    }
+    let show_slot_cols = services
+        .iter()
+        .any(|s| s["pid"].is_number() || s["uptime_seconds"].is_number());
+    if show_slot_cols {
+        println!(
+            "  {:<16} {:<10} {:<10} {:<8} UPTIME",
+            "SERVICE", "STATE", "HEALTH", "PID"
+        );
+        for service in &services {
+            let pid = service["pid"]
+                .as_u64()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "-".into());
+            let uptime = service["uptime_seconds"]
+                .as_u64()
+                .map(format_uptime)
+                .unwrap_or_else(|| "-".into());
+            println!(
+                "  {:<16} {:<10} {:<10} {:<8} {}",
+                service["service"].as_str().unwrap_or("?"),
+                service["state"].as_str().unwrap_or("?"),
+                service["health"].as_str().unwrap_or("-"),
+                pid,
+                uptime
+            );
+        }
+    } else {
+        for service in &services {
+            println!(
+                "  {:<20} {}",
+                service["service"].as_str().unwrap_or("?"),
+                service["state"].as_str().unwrap_or("?")
+            );
+        }
+    }
+}
+
 /// Start, stop and restart are addressed by id on the API; the CLI speaks in
 /// names, so it looks the id up first.
 async fn run_lifecycle(
@@ -1347,14 +1562,15 @@ async fn run_lifecycle(
     client: &reqwest::Client,
     name: &str,
     verb: &str,
+    slot: Option<u32>,
 ) -> anyhow::Result<()> {
     let base = config.api_base_url.trim_end_matches('/');
     let id = application_id(config, client, name).await?;
-    let response = client
-        .post(format!("{base}/apps/id/{id}/{verb}"))
-        .bearer_auth(&config.api_key)
-        .send()
-        .await?;
+    let mut url = format!("{base}/apps/id/{id}/{verb}");
+    if let Some(slot) = slot {
+        url.push_str(&format!("?slot={slot}"));
+    }
+    let response = client.post(url).bearer_auth(&config.api_key).send().await?;
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
@@ -1362,14 +1578,7 @@ async fn run_lifecycle(
     }
 
     let app: serde_json::Value = serde_json::from_str(&body)?;
-    println!("{name}: {}", app["status"].as_str().unwrap_or("?"));
-    for service in app["services"].as_array().unwrap_or(&vec![]) {
-        println!(
-            "  {:<20} {}",
-            service["service"].as_str().unwrap_or("?"),
-            service["state"].as_str().unwrap_or("?")
-        );
-    }
+    print_app_status(name, &app);
     Ok(())
 }
 
@@ -1488,7 +1697,7 @@ async fn run_env_command(
     Ok(())
 }
 
-async fn run_logs_command(app_name: &str) -> anyhow::Result<()> {
+async fn run_logs_command(app_name: &str, slot: Option<u32>) -> anyhow::Result<()> {
     let config = CliConfig::load()?.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -1498,11 +1707,14 @@ async fn run_logs_command(app_name: &str) -> anyhow::Result<()> {
 
     let client = platform_api_client()?;
     let id = application_id(&config, &client, app_name).await?;
-    let url = format!(
+    let mut url = format!(
         "{}/apps/id/{}/logs",
         config.api_base_url.trim_end_matches('/'),
         id
     );
+    if let Some(slot) = slot {
+        url.push_str(&format!("?slot={slot}"));
+    }
 
     let response = client.get(&url).bearer_auth(&config.api_key).send().await?;
 
@@ -2762,5 +2974,79 @@ mod tests {
             .find(|a| a.get_id() == "log_format")
             .expect("log_format argument");
         assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(LOG_FORMAT_ENV)));
+    }
+
+    #[test]
+    fn cli_parses_native_replicas_scale_status_and_slot_targeting() {
+        let add = Cli::try_parse_from([
+            "self-host",
+            "apps",
+            "add",
+            "--name",
+            "gh-runner",
+            "--native-command",
+            "/bin/sh",
+            "--native-command",
+            "-c",
+            "--native-command",
+            "exec ./run.sh",
+            "--working-dir",
+            "runner",
+            "--replicas",
+            "3",
+            "--unpublished",
+        ])
+        .unwrap();
+        match add.command {
+            Some(Command::Apps {
+                command:
+                    AppsCommand::Add {
+                        name,
+                        native_command,
+                        working_dir,
+                        replicas,
+                        unpublished,
+                        ..
+                    },
+            }) => {
+                assert_eq!(name, "gh-runner");
+                assert_eq!(native_command, vec!["/bin/sh", "-c", "exec ./run.sh"]);
+                assert_eq!(working_dir.as_deref(), Some("runner"));
+                assert_eq!(replicas, 3);
+                assert!(unpublished);
+            }
+            _ => panic!("unexpected command"),
+        }
+
+        let scale = Cli::try_parse_from(["self-host", "apps", "scale", "gh-runner", "4"]).unwrap();
+        assert!(matches!(
+            scale.command,
+            Some(Command::Apps {
+                command: AppsCommand::Scale { name, replicas: 4 }
+            }) if name == "gh-runner"
+        ));
+
+        let status = Cli::try_parse_from(["self-host", "apps", "status", "gh-runner"]).unwrap();
+        assert!(matches!(
+            status.command,
+            Some(Command::Apps {
+                command: AppsCommand::Status { name }
+            }) if name == "gh-runner"
+        ));
+
+        let stop =
+            Cli::try_parse_from(["self-host", "apps", "stop", "gh-runner", "--slot", "2"]).unwrap();
+        assert!(matches!(
+            stop.command,
+            Some(Command::Apps {
+                command: AppsCommand::Stop { name, slot: Some(2) }
+            }) if name == "gh-runner"
+        ));
+
+        let logs = Cli::try_parse_from(["self-host", "logs", "gh-runner", "--slot", "2"]).unwrap();
+        assert!(matches!(
+            logs.command,
+            Some(Command::Logs { app, slot: Some(2) }) if app == "gh-runner"
+        ));
     }
 }

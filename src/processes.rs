@@ -60,19 +60,29 @@ pub fn parse_ps(output: &str) -> Vec<Process> {
 }
 
 /// Everything a macOS native Application runs: the descendants of the root
-/// `native-run` that s6 supervises for it. The runner itself is the
-/// Platform's, so it is left out and its children are the roots.
+/// `native-run` process(es) that s6 supervises for it (single-replica or
+/// multi-slot). The runners themselves are the Platform's, so they are left
+/// out and their children are the roots.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn under_runner(processes: Vec<Process>, application_id: &str) -> Vec<Process> {
-    let service = format!("/services/{application_id}");
-    let Some(runner) = processes
+    let single = format!("/services/{application_id}");
+    let slot_prefix = format!("/services/{application_id}-slot-");
+    let mut parents: Vec<u32> = processes
         .iter()
-        .find(|p| p.command.contains("native-run --service ") && p.command.ends_with(&service))
+        .filter(|p| {
+            p.command.contains("native-run --service ")
+                && (p.command.ends_with(&single)
+                    || p.command
+                        .rsplit_once(&slot_prefix)
+                        .is_some_and(|(_, suffix)| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        }))
+        })
         .map(|p| p.pid)
-    else {
+        .collect();
+    if parents.is_empty() {
         return Vec::new();
-    };
-    let mut parents = vec![runner];
+    }
     let mut tree = Vec::new();
     let mut rest = processes;
     while !parents.is_empty() {
@@ -231,6 +241,22 @@ mod tests {
             [(12711, 12707), (12715, 12711)]
         );
         assert!(under_runner(parse_ps(output), "stopped00000").is_empty());
+    }
+
+    #[test]
+    fn macos_multi_slot_tree_collects_all_slot_runners() {
+        let output = "  PID  PPID USER %CPU RSS ARGS\n\
+            100 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456-slot-1\n\
+            101 100 sf-app-runner123456 1.0 1000 ./run.sh\n\
+            200 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456-slot-2\n\
+            201 200 sf-app-runner123456 2.0 2000 ./run.sh\n\
+            300 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/otherapp0000-slot-1\n\
+            301 300 sf-app-otherapp0000 0.5 500 ./other\n";
+        let tree = under_runner(parse_ps(output), "runner123456");
+        assert_eq!(
+            tree.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![101, 201]
+        );
     }
 
     #[test]

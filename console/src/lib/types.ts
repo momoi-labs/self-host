@@ -14,6 +14,9 @@ export type ServiceState = {
   exit_code?: number;
   restarts?: number;
   health?: string | null;
+  slot?: number | null;
+  pid?: number | null;
+  uptime_seconds?: number | null;
 };
 
 /** Limits on a native Application's whole process tree; a missing field is
@@ -36,6 +39,7 @@ export type NativeDefinition = {
   command: string[];
   working_dir?: string | null;
   port?: number | null;
+  replicas?: number;
   limits?: ResourceLimits;
   recipe?: NativeRecipe;
   /** Commands run in each Git candidate checkout, separate from account setup. */

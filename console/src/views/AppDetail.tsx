@@ -373,7 +373,7 @@ export function AppDetail({
           <TabsContent value="logs" className="detail-logs">
             {/* The panel is one row tall; the Application's log brings a
                 container picker above it, so the two share a wrapper. */}
-            <div className="detail-log-pane"><AppLogPane id={app.id} native={!!native} /></div>
+            <div className="detail-log-pane"><AppLogPane id={app.id} native={!!native} replicas={native?.replicas} /></div>
           </TabsContent>
           <TabsContent value="terminal" className="detail-pane" forceMount hidden={tab !== "terminal"}>
             {openedTerminal && (!native || capabilities?.terminal) ? (
