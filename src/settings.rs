@@ -33,6 +33,35 @@ pub const REMOTE_SCREEN_KEY: &str = "remote_screen";
 pub const REMOTE_SCREEN_SUBJECT: &str = "remote-screen";
 pub const HOST_TERMINAL_KEY: &str = "host_terminal";
 pub const HOST_TERMINAL_SUBJECT: &str = "host-terminal";
+pub const DEFAULT_BUILD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub const DEFAULT_IMAGE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const MIN_SOURCE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const MAX_SOURCE_TIMEOUT: Duration = Duration::from_secs(6 * 3600);
+pub const BUILD_TIMEOUT_KEY: &str = "build_timeout";
+pub const BUILD_TIMEOUT_SUBJECT: &str = "build-timeout";
+pub const IMAGE_TIMEOUT_KEY: &str = "image_timeout";
+pub const IMAGE_TIMEOUT_SUBJECT: &str = "image-timeout";
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SourceTimeoutFlags {
+    pub build: Option<Duration>,
+    pub image: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceTimeouts {
+    pub build: Duration,
+    pub image: Duration,
+}
+
+impl Default for SourceTimeouts {
+    fn default() -> Self {
+        Self {
+            build: DEFAULT_BUILD_TIMEOUT,
+            image: DEFAULT_IMAGE_TIMEOUT,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,6 +105,8 @@ pub struct Settings {
     pub remote_screen: Toggle,
     /// Whether the console may open a shell on the Host.
     pub host_terminal: Toggle,
+    pub build_timeout: Retention,
+    pub image_timeout: Retention,
 }
 
 /// Only the settings present change. `null` removes one, and the default
@@ -95,6 +126,10 @@ pub struct Update {
     pub remote_screen: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
     pub host_terminal: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    pub build_timeout: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    pub image_timeout: Option<Option<String>>,
 }
 
 /// Tells a field set to `null` apart from a field left out.
@@ -115,6 +150,8 @@ pub(crate) fn subject(payload: &serde_json::Value) -> (&'static str, &'static st
         payload.get("rewriteHost").is_some(),
         payload.get("remoteScreen").is_some(),
         payload.get("hostTerminal").is_some(),
+        payload.get("buildTimeout").is_some(),
+        payload.get("imageTimeout").is_some(),
     )
 }
 
@@ -126,12 +163,23 @@ fn subject_for(
     rewrite: bool,
     screen: bool,
     terminal: bool,
+    build: bool,
+    image: bool,
 ) -> (&'static str, &'static str) {
-    match (retention, pull, rewrite, screen, terminal) {
-        (false, true, false, false, false) => (PULL_NEWER_IMAGES_SUBJECT, "Image pulls"),
-        (false, false, true, false, false) => (REWRITE_HOST_SUBJECT, "Host header"),
-        (false, false, false, true, false) => (REMOTE_SCREEN_SUBJECT, "Remote screen"),
-        (false, false, false, false, true) => (HOST_TERMINAL_SUBJECT, "Host terminal"),
+    let touched: Vec<_> = [
+        (retention, (AUDIT_EVENTS_MAX_AGE_SUBJECT, "Audit history")),
+        (pull, (PULL_NEWER_IMAGES_SUBJECT, "Image pulls")),
+        (rewrite, (REWRITE_HOST_SUBJECT, "Host header")),
+        (screen, (REMOTE_SCREEN_SUBJECT, "Remote screen")),
+        (terminal, (HOST_TERMINAL_SUBJECT, "Host terminal")),
+        (build, (BUILD_TIMEOUT_SUBJECT, "Build timeout")),
+        (image, (IMAGE_TIMEOUT_SUBJECT, "Image timeout")),
+    ]
+    .into_iter()
+    .filter_map(|(on, subject)| on.then_some(subject))
+    .collect();
+    match touched[..] {
+        [one] => one,
         _ => (AUDIT_EVENTS_MAX_AGE_SUBJECT, "Audit history"),
     }
 }
@@ -215,6 +263,58 @@ async fn setting<S: StateStore>(state: &AppState<S>) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+async fn timeout_setting(store: &impl StateStore, key: &str) -> Option<String> {
+    store
+        .get_state(key)
+        .await
+        .ok()
+        .flatten()
+        .filter(|text| !text.is_empty())
+}
+
+fn resolve_timeout(
+    flag: Option<Duration>,
+    setting: Option<&str>,
+    default: Duration,
+) -> (Duration, Source) {
+    match (flag, setting.map(|text| validate_timeout("timeout", text))) {
+        (Some(flag), _) => (flag, Source::CommandLine),
+        (None, Some(Ok(value))) => (value, Source::Operator),
+        _ => (default, Source::Default),
+    }
+}
+
+fn timeout(flag: Option<Duration>, setting: Option<String>, default: Duration) -> Retention {
+    let (effective, source) = resolve_timeout(flag, setting.as_deref(), default);
+    Retention {
+        effective: format_duration(effective),
+        source,
+        setting,
+    }
+}
+
+pub(crate) async fn source_timeouts<S: StateStore>(state: &AppState<S>) -> SourceTimeouts {
+    let flags = state.source_timeout_flags;
+    let build = timeout_setting(&state.store, BUILD_TIMEOUT_KEY).await;
+    let image = timeout_setting(&state.store, IMAGE_TIMEOUT_KEY).await;
+    SourceTimeouts {
+        build: resolve_timeout(flags.build, build.as_deref(), DEFAULT_BUILD_TIMEOUT).0,
+        image: resolve_timeout(flags.image, image.as_deref(), DEFAULT_IMAGE_TIMEOUT).0,
+    }
+}
+
+pub fn validate_timeout(name: &str, text: &str) -> Result<Duration, String> {
+    let value = parse_duration(text)?;
+    if value < MIN_SOURCE_TIMEOUT || value > MAX_SOURCE_TIMEOUT {
+        return Err(format!(
+            "{name} must be between {} and {}",
+            format_duration(MIN_SOURCE_TIMEOUT),
+            format_duration(MAX_SOURCE_TIMEOUT)
+        ));
+    }
+    Ok(value)
+}
+
 async fn current<S: StateStore>(state: &AppState<S>) -> Settings {
     let setting = setting(state).await;
     let (effective, source) = match (state.audit_events_max_age_flag, &setting) {
@@ -237,6 +337,16 @@ async fn current<S: StateStore>(state: &AppState<S>) -> Settings {
         rewrite_host: toggle(toggle_setting(&state.store, REWRITE_HOST_KEY).await),
         remote_screen: toggle(toggle_setting(&state.store, REMOTE_SCREEN_KEY).await),
         host_terminal: toggle(toggle_setting(&state.store, HOST_TERMINAL_KEY).await),
+        build_timeout: timeout(
+            state.source_timeout_flags.build,
+            timeout_setting(&state.store, BUILD_TIMEOUT_KEY).await,
+            DEFAULT_BUILD_TIMEOUT,
+        ),
+        image_timeout: timeout(
+            state.source_timeout_flags.image,
+            timeout_setting(&state.store, IMAGE_TIMEOUT_KEY).await,
+            DEFAULT_IMAGE_TIMEOUT,
+        ),
     }
 }
 
@@ -267,6 +377,17 @@ pub(crate) async fn update<S: StateStore>(
                 .into_response();
         }
     }
+    for (key, value) in [
+        (BUILD_TIMEOUT_KEY, &update.build_timeout),
+        (IMAGE_TIMEOUT_KEY, &update.image_timeout),
+    ] {
+        if let Some(Some(text)) = value
+            && !text.trim().is_empty()
+            && let Err(message) = validate_timeout(key, text)
+        {
+            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
+        }
+    }
     let result = match update
         .audit_events_max_age
         .as_ref()
@@ -290,6 +411,27 @@ pub(crate) async fn update<S: StateStore>(
             .await
             .map_err(|e| e.to_string()),
     };
+    let mut result = result;
+    for (key, value) in [
+        (BUILD_TIMEOUT_KEY, &update.build_timeout),
+        (IMAGE_TIMEOUT_KEY, &update.image_timeout),
+    ] {
+        let Some(value) = value else { continue };
+        let text = value
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| validate_timeout(key, text).ok())
+            .map(format_duration)
+            .unwrap_or_default();
+        result = result.and(
+            state
+                .store
+                .store_state(key, &text)
+                .await
+                .map_err(|e| e.to_string()),
+        );
+    }
     let result = result.and(match update.pull_newer_images {
         None => Ok(()),
         Some(value) => state
@@ -391,12 +533,28 @@ pub(crate) async fn update<S: StateStore>(
             to: describe_toggle(&after.host_terminal),
         });
     }
+    if update.build_timeout.is_some() {
+        changes.push(crate::audit::Change {
+            setting: BUILD_TIMEOUT_KEY.into(),
+            from: describe(&before.build_timeout),
+            to: describe(&after.build_timeout),
+        });
+    }
+    if update.image_timeout.is_some() {
+        changes.push(crate::audit::Change {
+            setting: IMAGE_TIMEOUT_KEY.into(),
+            from: describe(&before.image_timeout),
+            to: describe(&after.image_timeout),
+        });
+    }
     let (id, name) = subject_for(
         update.audit_events_max_age.is_some(),
         update.pull_newer_images.is_some(),
         update.rewrite_host.is_some(),
         update.remote_screen.is_some(),
         update.host_terminal.is_some(),
+        update.build_timeout.is_some(),
+        update.image_timeout.is_some(),
     );
     let mut event = crate::audit::event(
         "configure",
@@ -716,6 +874,160 @@ mod tests {
 
         call(&app, "PUT", json!({"hostTerminal": null})).await;
         assert!(!host_terminal(&store).await);
+    }
+
+    async fn setup_with_timeouts(
+        flags: SourceTimeoutFlags,
+    ) -> (Router, AppState<FakeStateStore>, FakeStateStore) {
+        let store = FakeStateStore::new();
+        store.store_state("api_key", "root-secret").await.unwrap();
+        store.store_state("dns_suffix", "home.lan").await.unwrap();
+        let (app, state) = crate::build_platform_with_native(
+            store.clone(),
+            Arc::new(FakeDocker::new()),
+            Arc::new(FakeRoutes::new()),
+            Metrics::new(),
+            Arc::new(FakeVmRuntime),
+            Arc::new(crate::dns_records::UnservedZone),
+            (None, flags),
+            crate::ConsoleConfig::default(),
+            Arc::new(crate::native::lifecycle::HostRuntime::default()),
+        );
+        (app, state, store)
+    }
+
+    #[tokio::test]
+    async fn source_timeouts_default_to_fifteen_and_ten_minutes() {
+        let (app, state, _) = setup_with_timeouts(SourceTimeoutFlags::default()).await;
+        let (_, body) = call(&app, "GET", Value::Null).await;
+        assert_eq!(
+            body["buildTimeout"],
+            json!({"effective": "15m", "source": "default", "setting": null})
+        );
+        assert_eq!(
+            body["imageTimeout"],
+            json!({"effective": "10m", "source": "default", "setting": null})
+        );
+        assert_eq!(source_timeouts(&state).await, SourceTimeouts::default());
+    }
+
+    #[tokio::test]
+    async fn the_operators_source_timeouts_win_over_the_default_and_are_audited() {
+        let (app, state, store) = setup_with_timeouts(SourceTimeoutFlags::default()).await;
+        let (status, body) = call(
+            &app,
+            "PUT",
+            json!({"buildTimeout": "45m", "imageTimeout": "2h"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["buildTimeout"],
+            json!({"effective": "45m", "source": "operator", "setting": "45m"})
+        );
+        assert_eq!(
+            body["imageTimeout"],
+            json!({"effective": "2h", "source": "operator", "setting": "2h"})
+        );
+        assert_eq!(
+            source_timeouts(&state).await,
+            SourceTimeouts {
+                build: Duration::from_secs(45 * 60),
+                image: Duration::from_secs(2 * 3600),
+            }
+        );
+
+        call(&app, "PUT", json!({"buildTimeout": "30m"})).await;
+        let events: Vec<Value> = store
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        let event = events
+            .iter()
+            .find(|event| event["subject"]["id"] == BUILD_TIMEOUT_SUBJECT)
+            .expect("the change is audited under its own subject");
+        assert_eq!(event["subject"]["name"], "Build timeout");
+        assert_eq!(
+            event["changes"],
+            json!([{"setting": "build_timeout", "from": "45m", "to": "30m"}])
+        );
+
+        let (_, body) = call(
+            &app,
+            "PUT",
+            json!({"buildTimeout": null, "imageTimeout": null}),
+        )
+        .await;
+        assert_eq!(body["buildTimeout"]["source"], "default");
+        assert_eq!(body["imageTimeout"]["effective"], "10m");
+    }
+
+    #[tokio::test]
+    async fn the_command_line_pins_source_timeouts_over_the_operator() {
+        let (app, state, _) = setup_with_timeouts(SourceTimeoutFlags {
+            build: Some(Duration::from_secs(3600)),
+            image: Some(Duration::from_secs(5 * 60)),
+        })
+        .await;
+        let (_, body) = call(
+            &app,
+            "PUT",
+            json!({"buildTimeout": "45m", "imageTimeout": "20m"}),
+        )
+        .await;
+        assert_eq!(
+            body["buildTimeout"],
+            json!({"effective": "1h", "source": "command-line", "setting": "45m"})
+        );
+        assert_eq!(
+            body["imageTimeout"],
+            json!({"effective": "5m", "source": "command-line", "setting": "20m"})
+        );
+        assert_eq!(
+            source_timeouts(&state).await,
+            SourceTimeouts {
+                build: Duration::from_secs(3600),
+                image: Duration::from_secs(5 * 60),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_zero_or_out_of_range_source_timeout_is_refused() {
+        let (app, _, _) = setup_with_timeouts(SourceTimeoutFlags::default()).await;
+        for value in ["0", "0m", "59s", "7h", "soon"] {
+            for field in ["buildTimeout", "imageTimeout"] {
+                let (status, body) = call(&app, "PUT", json!({ field: value })).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}");
+                if value == "0m" {
+                    assert_eq!(
+                        body["error"],
+                        format!(
+                            "{} must be between 1m and 6h",
+                            if field == "buildTimeout" {
+                                "build_timeout"
+                            } else {
+                                "image_timeout"
+                            }
+                        )
+                    );
+                }
+            }
+        }
+        let (status, _) = call(
+            &app,
+            "PUT",
+            json!({"auditEventsMaxAge": "45d", "buildTimeout": "0m"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (_, body) = call(&app, "GET", Value::Null).await;
+        assert_eq!(body["buildTimeout"]["source"], "default");
+        assert_eq!(body["imageTimeout"]["source"], "default");
+        assert_eq!(body["auditEventsMaxAge"]["source"], "default");
     }
 
     #[test]

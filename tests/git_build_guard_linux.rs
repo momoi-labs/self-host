@@ -343,6 +343,7 @@ async fn source_build_guards_setuid_capabilities_shells_secrets_and_ignore_rules
         registry_credential_id: None,
         strict_build: true,
         build_target: None,
+        build_timeout: None,
     };
     let built = self_host::source::build(
         &private,
@@ -350,6 +351,7 @@ async fn source_build_guards_setuid_capabilities_shells_secrets_and_ignore_rules
         &source,
         None,
         &self_host::docker::CliDocker,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -397,6 +399,7 @@ async fn source_build_guards_setuid_capabilities_shells_secrets_and_ignore_rules
         &bad,
         None,
         &self_host::docker::CliDocker,
+        Default::default(),
     )
     .await
     .unwrap_err();

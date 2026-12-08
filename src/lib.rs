@@ -122,6 +122,7 @@ struct AppState<S: StateStore> {
     /// `--audit-events-max-age`, when the daemon was started with it. Pins the
     /// retention over the Operator's setting (ADR-0027).
     audit_events_max_age_flag: Option<std::time::Duration>,
+    source_timeout_flags: settings::SourceTimeoutFlags,
 }
 
 pub fn build_app<S: StateStore>(
@@ -158,7 +159,7 @@ pub fn build_app_with_vm_runtime<S: StateStore>(
         metrics,
         vm_runtime,
         zone,
-        None,
+        (None, Default::default()),
         ConsoleConfig::default(),
         Arc::new(native::lifecycle::HostRuntime::default()),
     )
@@ -180,7 +181,7 @@ pub fn build_app_with_console<S: StateStore>(
         metrics,
         Arc::new(vms::LimaRuntime::default()),
         Arc::new(dns_records::UnservedZone),
-        None,
+        (None, Default::default()),
         console,
         Arc::new(native::lifecycle::HostRuntime::default()),
     )
@@ -199,6 +200,7 @@ pub async fn boot_app_with_vm_runtime<S: StateStore>(
     vm_runtime: Arc<dyn VmRuntime>,
     zone: Arc<dyn dns_records::Zone>,
     audit_events_max_age_flag: Option<std::time::Duration>,
+    source_timeout_flags: settings::SourceTimeoutFlags,
     console: ConsoleConfig,
 ) -> Router {
     let (router, state) = build_platform_with_native(
@@ -208,7 +210,7 @@ pub async fn boot_app_with_vm_runtime<S: StateStore>(
         metrics,
         vm_runtime,
         zone,
-        audit_events_max_age_flag,
+        (audit_events_max_age_flag, source_timeout_flags),
         console,
         Arc::new(native::lifecycle::HostRuntime::default()),
     );
@@ -240,7 +242,7 @@ pub async fn boot_app_with_native_runtime<S: StateStore>(
         metrics,
         Arc::new(vms::LimaRuntime::default()),
         Arc::new(dns_records::UnservedZone),
-        None,
+        (None, Default::default()),
         ConsoleConfig::default(),
         native,
     );
@@ -271,7 +273,7 @@ fn build_platform<S: StateStore>(
         metrics,
         vm_runtime,
         zone,
-        audit_events_max_age_flag,
+        (audit_events_max_age_flag, Default::default()),
         ConsoleConfig::default(),
         Arc::new(native::lifecycle::HostRuntime::default()),
     )
@@ -285,12 +287,16 @@ fn build_platform_with_native<S: StateStore>(
     metrics: metrics::Metrics,
     vm_runtime: Arc<dyn VmRuntime>,
     zone: Arc<dyn dns_records::Zone>,
-    audit_events_max_age_flag: Option<std::time::Duration>,
+    (audit_events_max_age_flag, source_timeout_flags): (
+        Option<std::time::Duration>,
+        settings::SourceTimeoutFlags,
+    ),
     console: ConsoleConfig,
     native: Arc<dyn native::lifecycle::NativeRuntime>,
 ) -> (Router, AppState<S>) {
     let state = AppState {
         audit_events_max_age_flag,
+        source_timeout_flags,
         console_origin: console.origin,
         audit: Arc::new(audit::Journal::default()),
         store,

@@ -374,6 +374,7 @@ pub(crate) async fn execute(
     id: &str,
     expected_source: &crate::source::GitSource,
     revision: Option<String>,
+    timeouts: crate::settings::SourceTimeouts,
 ) -> Result<Vec<audit::Change>, apps::DeployError> {
     let current = apps::get_application(store, id).await?;
     let source = current
@@ -410,7 +411,7 @@ pub(crate) async fn execute(
     // A trigger is an explicit opt-in to accept commits from this branch. The
     // reviewed-update compare-and-swap still applies to the manual endpoint.
     pending.source_revision = Some(inspected.revision);
-    apps::finish_git_deploy(store, docker, routes, pending)
+    apps::finish_git_deploy(store, docker, routes, pending, timeouts)
         .await
         .map(|(_, changes)| changes)
 }

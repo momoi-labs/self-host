@@ -21,6 +21,7 @@ pub struct SourceBuild {
     pub strict: bool,
     pub target: Option<String>,
     pub secrets: crate::redaction::Secrets,
+    pub timeouts: crate::settings::SourceTimeouts,
 }
 
 #[derive(Debug)]
@@ -207,6 +208,7 @@ pub trait DockerRuntime: Send + Sync {
         _image: &str,
         _registry_config: Option<&Path>,
         _secrets: &crate::redaction::Secrets,
+        _limit: std::time::Duration,
     ) -> Result<String, DockerError> {
         Err(DockerError::Unavailable(
             "Git image pinning is unavailable in this runtime".into(),
@@ -353,9 +355,17 @@ impl DockerRuntime for CliDocker {
         image: &str,
         registry_config: Option<&Path>,
         secrets: &crate::redaction::Secrets,
+        limit: std::time::Duration,
     ) -> Result<String, DockerError> {
-        source_docker(registry_config, &["pull", "--quiet", image], false, secrets).await?;
-        let info = source_image_info(registry_config, image, secrets).await?;
+        source_docker(
+            registry_config,
+            &["pull", "--quiet", image],
+            false,
+            secrets,
+            limit,
+        )
+        .await?;
+        let info = source_image_info(registry_config, image, secrets, limit).await?;
         source_image_id(&info)
     }
 
@@ -373,10 +383,16 @@ impl DockerRuntime for CliDocker {
                 &["pull", "--quiet", image],
                 false,
                 &build.secrets,
+                build.timeouts.image,
             )
             .await?;
-            let info =
-                source_image_info(build.registry_config.as_deref(), image, &build.secrets).await?;
+            let info = source_image_info(
+                build.registry_config.as_deref(),
+                image,
+                &build.secrets,
+                build.timeouts.image,
+            )
+            .await?;
             if info.get("onbuild").is_some_and(|value| {
                 !value.is_null() && value.as_array().is_none_or(|values| !values.is_empty())
             }) {
@@ -461,6 +477,7 @@ impl DockerRuntime for CliDocker {
                 &["info", "--format", "{{.OSType}}/{{.Architecture}}"],
                 true,
                 &build.secrets,
+                build.timeouts.image,
             )
             .await?;
             let architecture = String::from_utf8_lossy(&architecture);
@@ -616,10 +633,16 @@ impl DockerRuntime for CliDocker {
             &refs,
             false,
             &build.secrets,
+            build.timeouts.build,
         )
         .await?;
-        let info =
-            source_image_info(build.registry_config.as_deref(), &build.tag, &build.secrets).await?;
+        let info = source_image_info(
+            build.registry_config.as_deref(),
+            &build.tag,
+            &build.secrets,
+            build.timeouts.image,
+        )
+        .await?;
         if !info
             .get("user")
             .and_then(serde_json::Value::as_str)
@@ -1527,6 +1550,7 @@ async fn source_docker(
     args: &[&str],
     capture: bool,
     secrets: &crate::redaction::Secrets,
+    limit: std::time::Duration,
 ) -> Result<Vec<u8>, DockerError> {
     let mut command = tokio::process::Command::new("docker");
     if let Some(path) = registry_config {
@@ -1537,14 +1561,7 @@ async fn source_docker(
             command.env("DOCKER_HOST", host);
         }
     }
-    source_command(
-        command,
-        args,
-        capture,
-        secrets,
-        std::time::Duration::from_secs(600),
-    )
-    .await
+    source_command(command, args, capture, secrets, limit).await
 }
 
 const SOURCE_METADATA_BYTES: usize = 65536;
@@ -1605,7 +1622,7 @@ async fn source_command(
         let mut log = SourceLog::new(secrets);
         log.push(1, &errors, true);
         return match result {
-            Err(_) => Err(log.refusal("Docker source build exceeded its ten-minute limit")),
+            Err(_) => Err(log.refusal(&exceeded(limit))),
             Ok(Err(error)) => Err(error),
             Ok(Ok((status, _))) if !status.success() => Err(log.refusal("Docker command failed")),
             Ok(Ok((_, output))) => Ok(output),
@@ -1639,11 +1656,18 @@ async fn source_command(
     log.push(1, &[], true);
     log.flush().await;
     match result {
-        Err(_) => Err(log.refusal("Docker source build exceeded its ten-minute limit")),
+        Err(_) => Err(log.refusal(&exceeded(limit))),
         Ok(Err(_)) => Err(source_refusal("Docker did not finish")),
         Ok(Ok(status)) if !status.success() => Err(log.refusal("Docker command failed")),
         Ok(Ok(_)) => Ok(Vec::new()),
     }
+}
+
+fn exceeded(limit: std::time::Duration) -> String {
+    format!(
+        "Docker source build exceeded its {} limit",
+        crate::settings::format_duration(limit)
+    )
 }
 
 async fn drain_tail(reader: Option<impl tokio::io::AsyncRead + Unpin>, kept: &mut Vec<u8>) {
@@ -1741,8 +1765,9 @@ async fn source_image_info(
     registry_config: Option<&Path>,
     image: &str,
     secrets: &crate::redaction::Secrets,
+    limit: std::time::Duration,
 ) -> Result<serde_json::Value, DockerError> {
-    let output = source_docker(registry_config, &["image", "inspect", "--format", "{\"onbuild\":{{json (index .Config \"OnBuild\")}},\"digests\":{{json .RepoDigests}},\"id\":{{json .Id}},\"user\":{{json (index .Config \"User\")}},\"shell\":{{json (index .Config \"Shell\")}}}", image], true, secrets).await?;
+    let output = source_docker(registry_config, &["image", "inspect", "--format", "{\"onbuild\":{{json (index .Config \"OnBuild\")}},\"digests\":{{json .RepoDigests}},\"id\":{{json .Id}},\"user\":{{json (index .Config \"User\")}},\"shell\":{{json (index .Config \"Shell\")}}}", image], true, secrets, limit).await?;
     serde_json::from_slice(&output).map_err(|_| source_refusal("Docker image metadata is invalid"))
 }
 
@@ -2067,6 +2092,7 @@ pub struct FakeDocker {
     pub removed_images: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub source_build_args:
         std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+    pub source_timeouts: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, std::time::Duration)>>>,
 }
 
 impl FakeDocker {
@@ -2094,6 +2120,7 @@ impl FakeDocker {
             volumes_removed: Default::default(),
             removed_images: Default::default(),
             source_build_args: Default::default(),
+            source_timeouts: Default::default(),
         }
     }
 
@@ -2160,6 +2187,10 @@ impl DockerRuntime for FakeDocker {
             .lock()
             .unwrap()
             .push(build.build_args.clone());
+        self.source_timeouts.lock().unwrap().extend([
+            ("build", build.timeouts.build),
+            ("image", build.timeouts.image),
+        ]);
         self.build_image(&build.context.to_string_lossy(), &build.tag)
             .await?;
         Ok(fake_source_id(&build.tag))
@@ -2169,7 +2200,9 @@ impl DockerRuntime for FakeDocker {
         image: &str,
         _registry_config: Option<&Path>,
         _secrets: &crate::redaction::Secrets,
+        limit: std::time::Duration,
     ) -> Result<String, DockerError> {
+        self.source_timeouts.lock().unwrap().push(("pull", limit));
         self.pull_image(image).await?;
         Ok(fake_source_id(image))
     }
@@ -2590,9 +2623,10 @@ where
         image: &str,
         registry_config: Option<&Path>,
         secrets: &crate::redaction::Secrets,
+        limit: std::time::Duration,
     ) -> Result<String, DockerError> {
         (**self)
-            .pin_source_image(image, registry_config, secrets)
+            .pin_source_image(image, registry_config, secrets, limit)
             .await
     }
     async fn open_terminal(
@@ -2920,12 +2954,12 @@ mod tests {
         let (result, log) = fake_docker(
             "echo '#1 started' >&2; sleep 30",
             &crate::redaction::Secrets::default(),
-            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(1),
         )
         .await;
         assert_eq!(
             cause(&result.unwrap_err()),
-            "Docker source build exceeded its ten-minute limit: #1 started"
+            "Docker source build exceeded its 1s limit: #1 started"
         );
         assert!(log.contains("#1 started"));
     }

@@ -476,8 +476,9 @@ async fn execute<S: StateStore>(
             source,
             revision,
         } => {
+            let timeouts = crate::settings::source_timeouts(&state).await;
             return crate::deployments::triggers::execute(
-                store, docker, routes, &id, &source, revision,
+                store, docker, routes, &id, &source, revision, timeouts,
             )
             .await
             .map_err(|error| ErrorReport::new(&error));
@@ -508,7 +509,8 @@ async fn execute<S: StateStore>(
                 .map(|(_, changes)| changes)
                 .map_err(|error| ErrorReport::new(&error));
             }
-            return apps::finish_git_deploy(store, docker, routes, *pending)
+            let timeouts = crate::settings::source_timeouts(&state).await;
+            return apps::finish_git_deploy(store, docker, routes, *pending, timeouts)
                 .await
                 .map(|(_, changes)| changes)
                 .map_err(|error| ErrorReport::new(&error));

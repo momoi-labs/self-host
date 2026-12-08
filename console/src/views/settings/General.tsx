@@ -31,6 +31,7 @@ import {
 import { Changes, type Change } from "../../components/Changes.js";
 import { Icon } from "../../components/Icon.js";
 import { api, failureOf } from "../../lib/api.js";
+import { timeoutProblem } from "../../lib/format.js";
 import { settingsQuery } from "../../lib/queries.js";
 import type { Settings } from "../../lib/types.js";
 import { SettingCard } from "./SettingCard.js";
@@ -390,6 +391,160 @@ export function HostAccess({ id }: PaneProps) {
           <AlertDescription>{toggleError}</AlertDescription>
         </Alert>
       ) : null}
+    </SettingCard>
+  );
+}
+
+type TimeoutKey = "buildTimeout" | "imageTimeout";
+const timeoutFields: { key: TimeoutKey; id: string; label: string; hint: string; flag: string; fallback: string }[] = [
+  {
+    key: "buildTimeout",
+    id: "build-timeout",
+    label: "Stop a Docker build after",
+    hint: "Each Application can set its own build timeout.",
+    flag: "--build-timeout",
+    fallback: "15m",
+  },
+  {
+    key: "imageTimeout",
+    id: "image-timeout",
+    label: "Stop an image pull or inspect after",
+    hint: "Applies to the base and Compose images of a Git build.",
+    flag: "--image-timeout",
+    fallback: "10m",
+  },
+];
+const timeoutUnits = units.filter((option) => option.value !== "d");
+
+function timeoutError(amount: string, unit: Unit): string | null {
+  return timeoutProblem(join(amount, unit));
+}
+
+export function SourceBuildTimeouts({ id }: PaneProps) {
+  const queryClient = useQueryClient();
+  const { data: settings } = useQuery(settingsQuery);
+  const [draft, setDraft] = useState<Record<TimeoutKey, { amount: string; unit: Unit }>>({
+    buildTimeout: { amount: "", unit: "m" },
+    imageTimeout: { amount: "", unit: "m" },
+  });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const read = (next: Settings) => {
+    const parts = (text: string | null) => {
+      const value = split(text ?? "");
+      return value.unit === "d" ? { amount: value.amount, unit: "m" as Unit } : value;
+    };
+    setDraft({ buildTimeout: parts(next.buildTimeout.setting), imageTimeout: parts(next.imageTimeout.setting) });
+  };
+  const started = useRef(false);
+  useEffect(() => {
+    if (!settings || started.current) return;
+    started.current = true;
+    read(settings);
+  }, [settings]);
+
+  const value = (key: TimeoutKey) => join(draft[key].amount, draft[key].unit);
+  const changed = timeoutFields.filter(({ key }) => settings && value(key) !== (settings[key].setting ?? ""));
+  const invalid = timeoutFields.some(({ key }) => timeoutError(draft[key].amount, draft[key].unit));
+  const editable = (key: TimeoutKey) => settings != null && settings[key].source !== "command-line";
+
+  async function save(body: Partial<Record<TimeoutKey, string | null>>) {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await api("/settings", { method: "PUT", body: JSON.stringify(body) });
+      if (!res.ok) throw new Error((await failureOf(res)).error);
+      const next = (await res.json()) as Settings;
+      queryClient.setQueryData(settingsQuery.queryKey, next);
+      read(next);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (invalid) return;
+    void save(Object.fromEntries(changed.map(({ key }) => [key, value(key) || null])));
+  }
+
+  const status = (key: TimeoutKey, flag: string) => {
+    const current = settings?.[key];
+    if (!current) return null;
+    if (current.source === "command-line") return <>Set to {current.effective} by <code>{flag}</code>.</>;
+    if (current.source === "operator") return `Saved as ${current.effective}.`;
+    return null;
+  };
+
+  return (
+    <SettingCard id={id} title="Docker build timeouts">
+      <Form onSubmit={submit}>
+        <div className="form-body">
+          {timeoutFields.map((field) => {
+            const pinned = settings?.[field.key].source === "command-line";
+            const shown = pinned ? split(settings?.[field.key].effective ?? "") : draft[field.key];
+            const message = status(field.key, field.flag);
+            return (
+              <FormField
+                key={field.key}
+                id={field.id}
+                label={field.label}
+                hint={<>{field.hint} {message}</>}
+                error={timeoutError(draft[field.key].amount, draft[field.key].unit)}
+              >
+                <div className="settings-duration">
+                  <Input
+                    id={field.id}
+                    type="number"
+                    min={1}
+                    inputMode="numeric"
+                    placeholder={split(field.fallback).amount}
+                    value={shown.amount}
+                    disabled={!editable(field.key) || saving}
+                    onChange={(event) => setDraft({ ...draft, [field.key]: { ...draft[field.key], amount: event.target.value } })}
+                  />
+                  <Select
+                    value={shown.unit}
+                    disabled={!editable(field.key) || saving}
+                    onValueChange={(next) => setDraft({ ...draft, [field.key]: { ...draft[field.key], unit: next as Unit } })}
+                  >
+                    <SelectTrigger aria-label="Time unit"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      {timeoutUnits.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  {settings?.[field.key].setting && !pinned ? (
+                    <Button size="sm" variant="ghost" type="button" disabled={saving} onClick={() => void save({ [field.key]: null })}>
+                      Reset to default ({field.fallback})
+                    </Button>
+                  ) : null}
+                </div>
+              </FormField>
+            );
+          })}
+
+          {error ? (
+            <Alert variant="error">
+              <Icon name="alert" size="md" />
+              <AlertDescription>{error}</AlertDescription>
+            </Alert>
+          ) : null}
+        </div>
+
+        <FormActions tone={changed.length ? "warning" : "neutral"} message={changed.length ? "Unsaved changes." : "The next Git build uses these limits."}>
+          {changed.length ? (
+            <Button size="sm" type="button" disabled={saving} onClick={() => settings && read(settings)}>
+              Discard
+            </Button>
+          ) : null}
+          <Button size="sm" variant="primary" type="submit" disabled={saving || invalid || !changed.length}>
+            Save
+          </Button>
+        </FormActions>
+      </Form>
     </SettingCard>
   );
 }

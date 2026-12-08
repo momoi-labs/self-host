@@ -1,4 +1,7 @@
 import { Checkbox, FormField, Input, Label, Textarea } from "@momoi-labs/kiso-react";
+import { useQuery } from "@tanstack/react-query";
+import { timeoutProblem } from "../lib/format.js";
+import { settingsQuery } from "../lib/queries.js";
 import type { GitSource } from "../lib/types.js";
 
 export type GitFields = {
@@ -15,6 +18,7 @@ export type GitFields = {
   username: string;
   token: string;
   target: string;
+  buildTimeout: string;
   strict: boolean;
 };
 
@@ -26,7 +30,8 @@ export function gitFieldsOf(source?: GitSource): GitFields {
     dockerfile: source?.dockerfile ?? "Dockerfile", composePath: source?.compose_path ?? "",
     args: lines(source?.build_args), secrets: lines(source?.build_secrets),
     credentialId: source?.credential_id ?? "", registryCredentialId: source?.registry_credential_id ?? "",
-    username: "", token: "", target: source?.build_target ?? "", strict: source?.strict_build ?? false,
+    username: "", token: "", target: source?.build_target ?? "",
+    buildTimeout: source?.build_timeout ?? "", strict: source?.strict_build ?? false,
   };
 }
 
@@ -44,6 +49,7 @@ export function gitSourceOf(fields: GitFields): GitSource {
     credential_id: fields.credentialId.trim() || undefined,
     registry_credential_id: fields.registryCredentialId.trim() || undefined,
     build_target: fields.target.trim() || undefined,
+    build_timeout: fields.buildTimeout.trim() || undefined,
     strict_build: fields.strict,
   };
 }
@@ -56,6 +62,7 @@ export function GitSourceFields({ fields, onChange, includeRepository = true, se
   section?: "all" | "repository" | "build";
 }) {
   const set = (key: Exclude<keyof GitFields, "strict">, value: string) => onChange({ ...fields, [key]: value });
+  const platformTimeout = useQuery(settingsQuery).data?.buildTimeout.effective;
   return <>
     {section !== "build" ? <>
       {includeRepository ? <FormField id="f-git-repository" label="Repository URL" hint="HTTP or HTTPS URL.">
@@ -80,6 +87,9 @@ export function GitSourceFields({ fields, onChange, includeRepository = true, se
         <Textarea id="f-git-secrets" className="mono" rows={3} value={fields.secrets} onChange={(event) => set("secrets", event.target.value)} />
       </FormField>
       <FormField id="f-registry-credential" label="Registry credential id" value={fields.registryCredentialId} onChange={(event) => set("registryCredentialId", event.target.value)} hint="Optional saved registry credential for private base images." />
+      <FormField id="f-git-build-timeout" label="Build timeout" className="mono" value={fields.buildTimeout} onChange={(event) => set("buildTimeout", event.target.value)}
+        placeholder={platformTimeout ?? ""} error={timeoutProblem(fields.buildTimeout)}
+        hint={`Stops docker build after this long. Leave empty to use the Platform setting${platformTimeout ? `, ${platformTimeout}` : ""}.`} />
       <div className="field">
         <div className="check">
           <Checkbox id="f-git-strict" checked={fields.strict} aria-describedby="f-git-strict-help"
