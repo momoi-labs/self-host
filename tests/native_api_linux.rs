@@ -1432,7 +1432,11 @@ async fn native_replicas_isolate_slots_and_reconcile_without_restarting_healthy_
 
     let home = fixture.runtime.home(&id).unwrap();
     for slot in 1..=2_u32 {
-        let slot_dir = home.join("slots").join(slot.to_string());
+        let slot_dir = if slot == 1 {
+            home.clone()
+        } else {
+            home.join("slots").join(slot.to_string())
+        };
         let info = fs::read_to_string(slot_dir.join("slot-info")).unwrap();
         assert_eq!(
             info.trim(),
@@ -1507,4 +1511,8 @@ async fn native_replicas_isolate_slots_and_reconcile_without_restarting_healthy_
         .await;
     assert_eq!(after_down.1["services"].as_array().unwrap().len(), 1);
     assert_eq!(after_down.1["services"][0]["service"], "main");
+    assert_eq!(
+        after_down.1["services"][0]["pid"].as_u64(),
+        Some(pid1_before)
+    );
 }

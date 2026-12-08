@@ -2075,11 +2075,24 @@ async fn accept_deploy<S: StateStore>(
 async fn get_app<S: StateStore>(
     state: axum::extract::State<AppState<S>>,
     axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SlotQuery>,
 ) -> Response {
-    match apps::get_application(&state.store, &id).await {
-        Ok(app) => (StatusCode::OK, Json(observed(&state, app).await)).into_response(),
-        Err(e) => deploy_error_response(e),
+    let app = match apps::get_application(&state.store, &id).await {
+        Ok(app) => app,
+        Err(e) => return deploy_error_response(e),
+    };
+    if let Some(slot) = query.slot
+        && let Err(error) = native::lifecycle::validate_slot_target(&app, Some(slot))
+    {
+        return deploy_error_response(DeployError::InvalidNative(error.to_string()));
     }
+    let mut response = observed(&state, app).await;
+    if let Some(slot) = query.slot {
+        response
+            .services
+            .retain(|service| service.slot.is_none_or(|own| own == slot));
+    }
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2309,7 +2322,7 @@ async fn deploy_app<S: StateStore>(
     }
     if let Some(source) = body.git {
         if is_native
-            && let Err(error) = native::lifecycle::validate_environment(
+            && let Err(error) = native::lifecycle::validate_new_environment(
                 &body
                     .environment
                     .iter()
@@ -2671,7 +2684,7 @@ async fn set_env_record<S: StateStore>(
     }
     if matches!(app.runtime, Runtime::Native(_))
         && let Err(error) =
-            native::lifecycle::validate_environment(&[(body.key.clone(), body.value.clone())])
+            native::lifecycle::validate_new_environment(&[(body.key.clone(), body.value.clone())])
     {
         return deploy_error_response(DeployError::InvalidNative(error.to_string()));
     }

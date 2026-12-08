@@ -49,10 +49,9 @@ Use the existing Native process form for dependencies, setup, a foreground
 command, Variables and an optional HTTP port. HTTP listeners must bind to
 `127.0.0.1`; socket readiness also checks the account and active service group.
 The existing proxy and DNS publish the Web Target on the LAN. Unpublished
-workers use the same lifecycle without an HTTP listener, and support
-`runtime.replicas` (1–64) for independent parallel slots under s6 with isolated
-`<workdir>/slots/<slot>` directories and `SELF_HOST_SLOT` environment metadata
-(see [Parallel slots (`replicas`)](native-applications.md#parallel-slots-replicas)).
+workers use the same lifecycle without an HTTP listener. A worker without a
+Git source can run parallel slots with `runtime.replicas`. See
+[Parallel slots (`replicas`)](native-applications.md#parallel-slots-replicas).
 
 Setup runs under s6 and the Application Account, including mise installation.
 Reapplying an unchanged recipe reuses its receipt. A stopped Application stays

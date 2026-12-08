@@ -291,6 +291,9 @@ enum AppsCommand {
     Status {
         /// Application name
         name: String,
+        /// Show only this 1-based slot of a native Application
+        #[arg(long)]
+        slot: Option<u32>,
     },
     /// Scale a native Application's parallel slot count
     Scale {
@@ -1388,11 +1391,12 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
                 );
             }
         }
-        AppsCommand::Status { name } => {
+        AppsCommand::Status { name, slot } => {
             let base = config.api_base_url.trim_end_matches('/');
             let id = application_id(&config, &client, &name).await?;
+            let query = slot.map(|slot| format!("?slot={slot}")).unwrap_or_default();
             let response = client
-                .get(format!("{base}/apps/id/{id}"))
+                .get(format!("{base}/apps/id/{id}{query}"))
                 .bearer_auth(&config.api_key)
                 .send()
                 .await?;
@@ -1418,6 +1422,11 @@ async fn run_apps_command(command: AppsCommand) -> anyhow::Result<()> {
                 return Err(api_error("Scale failed", status, &current_body));
             }
             let current: serde_json::Value = serde_json::from_str(&current_body)?;
+            if !current["git"].is_null() {
+                anyhow::bail!(
+                    "scaling replicas is only supported for native Applications without a Git source"
+                );
+            }
             let mut runtime = current["runtime"]
                 .as_object()
                 .filter(|r| r.get("kind").and_then(|v| v.as_str()) == Some("native"))
@@ -3026,11 +3035,13 @@ mod tests {
             }) if name == "gh-runner"
         ));
 
-        let status = Cli::try_parse_from(["self-host", "apps", "status", "gh-runner"]).unwrap();
+        let status =
+            Cli::try_parse_from(["self-host", "apps", "status", "gh-runner", "--slot", "2"])
+                .unwrap();
         assert!(matches!(
             status.command,
             Some(Command::Apps {
-                command: AppsCommand::Status { name }
+                command: AppsCommand::Status { name, slot: Some(2) }
             }) if name == "gh-runner"
         ));
 

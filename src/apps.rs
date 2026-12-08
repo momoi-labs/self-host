@@ -613,6 +613,10 @@ async fn pending_record(
         }
         crate::native::lifecycle::validate_definition(&id, definition, publication)
             .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
+        if source == SOURCE_GIT {
+            crate::native::lifecycle::refuse_git_replicas(definition)
+                .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
+        }
         crate::native::lifecycle::validate_port(store, &id, definition.port).await?;
     }
     let (hostname, aliases, web_target_port) = match publication {
@@ -864,7 +868,7 @@ pub async fn prepare_deploy_native(
             "native source requires native Runtime".into(),
         ));
     }
-    crate::native::lifecycle::validate_environment(&environment)
+    crate::native::lifecycle::validate_new_environment(&environment)
         .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
     let previous = store.find_application_by_name(name).await?;
     let record = pending_record(store, name, String::new(), SOURCE_NATIVE, None, &options).await?;
@@ -1025,6 +1029,10 @@ async fn prepare_native_update(
     }
     crate::native::lifecycle::validate_definition(&record.id, definition, record.publication)
         .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
+    if record.git.is_some() {
+        crate::native::lifecycle::refuse_git_replicas(definition)
+            .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
+    }
     crate::native::lifecycle::validate_port(store, &record.id, definition.port).await?;
     record.web_target_port = definition.port;
     if record.publication == Publication::Unpublished {
@@ -2967,6 +2975,8 @@ async fn apply_git_update(
             record.publication,
         )
         .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
+        crate::native::lifecycle::refuse_git_replicas(&definition)
+            .map_err(|e| DeployError::InvalidNative(e.to_string()))?;
         crate::native::lifecycle::validate_port(store, &record.id, definition.port).await?;
         record.web_target_port = definition.port;
         record.runtime = Runtime::Native(definition);

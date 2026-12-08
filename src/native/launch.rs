@@ -359,27 +359,6 @@ pub(crate) fn launch_input(
     }
 }
 
-/// Runs one slot of a multi-replica native Application inside
-/// `<root>/sf-app-<id>/slot-<slot>`, with app-level limits on the parent cgroup.
-#[cfg(target_os = "linux")]
-pub(crate) fn launch_slot(
-    root: &CgroupRoot,
-    slot: u32,
-    request: &LaunchRequest,
-) -> Result<LaunchedProcess, LaunchError> {
-    let account = super::identity::resolve(&request.account)?;
-    working_dir_within(&account.home, &request.working_dir)?;
-    validate(request)?;
-    let cgroup = root.create_slot(&request.application_id, slot, &request.limits)?;
-    match launch_in_input(&cgroup, request, std::process::Stdio::null()) {
-        Ok(process) => Ok(process),
-        Err(error) => {
-            let _ = cgroup.remove();
-            Err(error)
-        }
-    }
-}
-
 /// Readiness runs in the main command's existing resource context, with
 /// exactly the same identity checks and privilege drop as a fresh launch.
 #[cfg(target_os = "linux")]

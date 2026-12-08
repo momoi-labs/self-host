@@ -25,30 +25,31 @@ pub fn is_slot_variable(key: &str) -> bool {
     SLOT_ENV_VARS.contains(&key)
 }
 
-/// The s6 service directory name for an Application slot.
-/// Single-replica Applications (`slot = None`) keep `<id>` unchanged for
-/// backwards compatibility; multi-replica Applications use `<id>-slot-<n>`.
+/// The s6 service directory name for an Application slot. Slot 1
+/// (`None`) is always `<id>`, so it keeps one identity at every replica
+/// count; slot `n >= 2` is `<id>-<n>`.
 pub fn slot_service_id(application_id: &str, slot: Option<u32>) -> String {
     match slot {
-        None => application_id.to_owned(),
-        Some(n) => format!("{application_id}-slot-{n}"),
+        None | Some(1) => application_id.to_owned(),
+        Some(n) => format!("{application_id}-{n}"),
     }
 }
 
 /// Parses a service directory name belonging to `application_id`.
-/// Returns `Some(None)` for `<id>`, `Some(Some(n))` for `<id>-slot-<n>`,
-/// and `None` for any unrelated directory name.
+/// Returns `Some(None)` for `<id>`, `Some(Some(n))` for `<id>-<n>` with
+/// `n >= 2`, and `None` for any unrelated directory name.
 pub fn parse_slot_service_id(application_id: &str, service_name: &str) -> Option<Option<u32>> {
     if service_name == application_id {
         return Some(None);
     }
-    let prefix = format!("{application_id}-slot-");
-    let rest = service_name.strip_prefix(&prefix)?;
+    let rest = service_name
+        .strip_prefix(application_id)?
+        .strip_prefix('-')?;
     if rest.is_empty() || rest.starts_with('0') || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let slot = rest.parse::<u32>().ok()?;
-    (slot >= 1).then_some(Some(slot))
+    (slot >= 2).then_some(Some(slot))
 }
 
 /// Slot metadata variables injected into every slot process environment.
@@ -168,13 +169,20 @@ impl ServiceDefinition {
         let account = AccountName::parse(&self.account)?;
         let home = super::resolve(&account)?.home;
         let mut environment = super::mise::environment(&home, &self.environment);
-        environment.extend(slot_environment(
+        if self.effective_replicas() > 1 {
+            environment.retain(|(key, _)| !is_slot_variable(key));
+        }
+        let injected: Vec<_> = slot_environment(
             self.effective_slot(),
             self.effective_replicas(),
             self.effective_slot_dir(),
-        ));
+        )
+        .into_iter()
+        .filter(|(key, _)| !environment.iter().any(|(existing, _)| existing == key))
+        .collect();
+        environment.extend(injected);
         Ok(LaunchRequest {
-            application_id: self.application_id.clone(),
+            application_id: self.service_id(),
             account,
             command: super::mise::command_at(&home, &self.recipe, &self.working_dir, command),
             working_dir: self.working_dir.clone(),
@@ -218,6 +226,9 @@ pub struct ServiceStatus {
     pub exit_code: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<SlotStatus>,
+    /// The s6 slot services differ from the configured replicas.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_slots: bool,
 }
 
 impl ServiceStatus {
@@ -241,6 +252,7 @@ impl ServiceStatus {
             uptime_seconds,
             exit_code,
             slots,
+            stale_slots: false,
         }
     }
 }
@@ -276,6 +288,7 @@ pub fn parse_svstat(id: &str, text: &str, intended_running: bool) -> Result<Serv
         uptime_seconds,
         exit_code,
         slots: Vec::new(),
+        stale_slots: false,
     })
 }
 
@@ -462,13 +475,8 @@ pub(crate) mod host {
     pub fn finish_service(service: &Path) -> Result<()> {
         let stored = read_service(service)?;
         let root = CgroupRoot::at(stored.cgroup_root).context("cgroup delegation unavailable; enable cpu, memory and pids for self-host-native.service")?;
-        if let Some(slot) = stored.definition.slot {
-            root.slot(&stored.definition.application_id, slot)?
-                .kill(Duration::from_secs(5))?;
-        } else {
-            root.application(&stored.definition.application_id)?
-                .kill(Duration::from_secs(5))?;
-        }
+        root.application(&stored.definition.service_id())?
+            .kill(Duration::from_secs(5))?;
         Ok(())
     }
 
@@ -528,13 +536,8 @@ pub(crate) mod host {
         // s6-setlock prevents simultaneous runners. Clean orphaned trees
         // before a new launch, including a previous SIGKILL or power loss.
         #[cfg(target_os = "linux")]
-        if let Some(slot) = definition.slot {
-            root.slot(&definition.application_id, slot)?
-                .kill(Duration::from_secs(5))?;
-        } else {
-            root.application(&definition.application_id)?
-                .kill(Duration::from_secs(5))?;
-        }
+        root.application(&definition.service_id())?
+            .kill(Duration::from_secs(5))?;
         STOP.store(false, Ordering::SeqCst);
         // SAFETY: handler only sets a lock-free atomic. No allocation or IO.
         unsafe {
@@ -552,11 +555,7 @@ pub(crate) mod host {
         require_environment(service, definition)?;
         let request = definition.request(definition.command.clone(), Purpose::Main)?;
         #[cfg(target_os = "linux")]
-        let launched = if let Some(slot) = definition.slot {
-            super::super::launch::launch_slot(&root, slot, &request)
-        } else {
-            super::super::launch(&root, &request)
-        };
+        let launched = super::super::launch(&root, &request);
         #[cfg(target_os = "macos")]
         let launched = super::super::launch(&request);
         let mut main = launched
@@ -892,14 +891,8 @@ impl Supervisor {
         Ok(self.cgroup_root.application(id)?)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn slot_cgroup(&self, id: &str, slot: u32) -> Result<super::ApplicationCgroup> {
-        Ok(self.cgroup_root.slot(id, slot)?)
-    }
-
     /// Lists existing slot service directories for `application_id`:
-    /// `None` represents the single-replica `<id>` service, and `Some(k)`
-    /// represents `<id>-slot-<k>`.
+    /// `None` is slot 1 (`<id>`), and `Some(k)` is `<id>-<k>`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn list_slots(&self, application_id: &str) -> Result<Vec<Option<u32>>> {
         validate_service_id(application_id)?;
@@ -951,12 +944,6 @@ impl Supervisor {
             &serde_json::to_vec(&stored)?,
             0o600,
         )?;
-        #[cfg(target_os = "linux")]
-        if definition.slot.is_some() {
-            self.cgroup_root
-                .application(&definition.application_id)?
-                .update_limits(&definition.limits)?;
-        }
         Ok(())
     }
 
@@ -1260,17 +1247,7 @@ impl Supervisor {
         // Preparation runs through N1 while s6 is down. A daemon crash can
         // leave that tree behind even though s6 has no runner to stop.
         #[cfg(target_os = "linux")]
-        {
-            if let Ok(Some(def)) = self.read_definition(id)
-                && let Some(slot) = def.slot
-            {
-                self.cgroup_root
-                    .slot(&def.application_id, slot)?
-                    .kill(timeout)?;
-            } else {
-                self.cgroup_root.application(id)?.kill(timeout)?;
-            }
-        }
+        self.cgroup_root.application(id)?.kill(timeout)?;
         Ok(())
     }
     pub fn restart(&self, id: &str, timeout: Duration) -> Result<()> {
@@ -1385,24 +1362,20 @@ mod tests {
     }
 
     #[test]
-    fn slot_service_ids_preserve_legacy_single_replica_name() {
+    fn slot_service_ids_keep_slot_one_on_the_legacy_name() {
         assert_eq!(slot_service_id("abc123", None), "abc123");
-        assert_eq!(slot_service_id("abc123", Some(1)), "abc123-slot-1");
-        assert_eq!(slot_service_id("abc123", Some(3)), "abc123-slot-3");
+        assert_eq!(slot_service_id("abc123", Some(1)), "abc123");
+        assert_eq!(slot_service_id("abc123", Some(3)), "abc123-3");
 
         assert_eq!(parse_slot_service_id("abc123", "abc123"), Some(None));
-        assert_eq!(
-            parse_slot_service_id("abc123", "abc123-slot-1"),
-            Some(Some(1))
-        );
-        assert_eq!(
-            parse_slot_service_id("abc123", "abc123-slot-12"),
-            Some(Some(12))
-        );
-        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-0"), None);
-        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-01"), None);
-        assert_eq!(parse_slot_service_id("abc123", "abc123-slot-foo"), None);
-        assert_eq!(parse_slot_service_id("abc123", "other-slot-1"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-2"), Some(Some(2)));
+        assert_eq!(parse_slot_service_id("abc123", "abc123-12"), Some(Some(12)));
+        assert_eq!(parse_slot_service_id("abc123", "abc123-1"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-0"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-02"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc123-foo"), None);
+        assert_eq!(parse_slot_service_id("abc123", "abc1234-2"), None);
+        assert_eq!(parse_slot_service_id("abc123", "other-2"), None);
     }
 
     #[test]
@@ -1428,7 +1401,7 @@ mod tests {
 
     #[test]
     fn svstat_parses_running_and_stopped_with_pid_uptime_and_exit_code() {
-        let running = parse_svstat("app-slot-1", "true true 4242 185 -1\n", true).unwrap();
+        let running = parse_svstat("app", "true true 4242 185 -1\n", true).unwrap();
         assert!(running.running);
         assert!(running.ready);
         assert!(running.intended_running);
@@ -1436,7 +1409,7 @@ mod tests {
         assert_eq!(running.uptime_seconds, Some(185));
         assert_eq!(running.exit_code, None);
 
-        let stopped = parse_svstat("app-slot-2", "false false -1 12 137\n", false).unwrap();
+        let stopped = parse_svstat("app-2", "false false -1 12 137\n", false).unwrap();
         assert!(!stopped.running);
         assert!(!stopped.ready);
         assert!(!stopped.intended_running);

@@ -53,15 +53,6 @@ impl CgroupRoot {
         })
     }
 
-    /// Locate one slot's child cgroup under the Application's parent cgroup.
-    pub fn slot(&self, application_id: &str, slot: u32) -> Result<ApplicationCgroup, CgroupError> {
-        validate_id(application_id)?;
-        validate_slot(slot)?;
-        Ok(ApplicationCgroup {
-            path: slot_cgroup_path(&self.0, application_id, slot),
-        })
-    }
-
     /// Enables the controllers for the root's children, creates
     /// `<root>/sf-app-<id>` and writes the limits into it, with
     /// `memory.oom.group` set so an OOM kill takes the whole tree.
@@ -94,53 +85,6 @@ impl CgroupRoot {
         cgroup.write_limits(limits)?;
         Ok(cgroup)
     }
-
-    /// Creates `<root>/sf-app-<id>/slot-<slot>` under an Application-level
-    /// parent cgroup that enforces `limits` across all slots together.
-    /// Each slot leaf sets `memory.oom.group = 1` so an OOM takes that slot's
-    /// tree without unnecessarily killing sibling slots.
-    pub fn create_slot(
-        &self,
-        application_id: &str,
-        slot: u32,
-        limits: &ResourceLimits,
-    ) -> Result<ApplicationCgroup, CgroupError> {
-        validate_id(application_id)?;
-        validate_slot(slot)?;
-        let enabling = subtree_control_enabling();
-        write(&self.0.join("cgroup.subtree_control"), &enabling)?;
-        let parent_path = self.0.join(format!("sf-app-{application_id}"));
-        match std::fs::create_dir(&parent_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(CgroupError::Io {
-                    path: parent_path,
-                    source,
-                });
-            }
-        }
-        let parent = ApplicationCgroup {
-            path: parent_path.clone(),
-        };
-        parent.write_resource_limits(limits)?;
-        write(&parent_path.join("cgroup.subtree_control"), &enabling)?;
-        let path = parent_path.join(format!("slot-{slot}"));
-        match std::fs::create_dir(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let leftover = ApplicationCgroup { path: path.clone() };
-                let pids = leftover.processes()?;
-                if !pids.is_empty() {
-                    return Err(CgroupError::StillRunning { path, pids });
-                }
-            }
-            Err(source) => return Err(CgroupError::Io { path, source }),
-        }
-        let cgroup = ApplicationCgroup { path };
-        cgroup.write_limits(&ResourceLimits::NONE)?;
-        Ok(cgroup)
-    }
 }
 
 /// One Application's cgroup: the directory its whole process tree lives in.
@@ -154,27 +98,14 @@ impl ApplicationCgroup {
         &self.path
     }
 
-    fn write_resource_limits(&self, limits: &ResourceLimits) -> Result<(), CgroupError> {
+    fn write_limits(&self, limits: &ResourceLimits) -> Result<(), CgroupError> {
         write(&self.path.join("cpu.max"), &cpu_max(limits.cpu_percent))?;
         write(
             &self.path.join("memory.max"),
             &memory_max(limits.memory_bytes),
         )?;
-        write(&self.path.join("pids.max"), &pids_max(limits.max_tasks))
-    }
-
-    fn write_limits(&self, limits: &ResourceLimits) -> Result<(), CgroupError> {
-        self.write_resource_limits(limits)?;
+        write(&self.path.join("pids.max"), &pids_max(limits.max_tasks))?;
         write(&self.path.join("memory.oom.group"), "1")
-    }
-
-    /// Updates resource limits on an already-created Application cgroup.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn update_limits(&self, limits: &ResourceLimits) -> Result<(), CgroupError> {
-        if self.path.exists() {
-            self.write_resource_limits(limits)?;
-        }
-        Ok(())
     }
 
     /// Moves a process into the cgroup. The launcher does this from inside
@@ -183,24 +114,11 @@ impl ApplicationCgroup {
         write(&self.path.join("cgroup.procs"), &pid.to_string())
     }
 
-    /// The pids in the cgroup right now, including any `slot-*` child cgroups.
-    /// A process that has exited and not been reaped yet is no longer listed.
+    /// The pids in the cgroup right now. A process that has exited and not
+    /// been reaped yet is no longer listed.
     pub fn processes(&self) -> Result<Vec<u32>, CgroupError> {
-        let mut pids = parse_pids(&read(&self.path.join("cgroup.procs"))?);
-        if let Ok(entries) = std::fs::read_dir(&self.path) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_str().is_some_and(|n| n.starts_with("slot-")) {
-                    let child = entry.path();
-                    if child.is_dir()
-                        && let Ok(child_procs) = read(&child.join("cgroup.procs"))
-                    {
-                        pids.extend(parse_pids(&child_procs));
-                    }
-                }
-            }
-        }
-        Ok(pids)
+        let procs = read(&self.path.join("cgroup.procs"))?;
+        Ok(parse_pids(&procs))
     }
 
     /// OOM kills recorded for this tree before cleanup removes the cgroup.
@@ -219,15 +137,6 @@ impl ApplicationCgroup {
         if !self.path.exists() {
             return Ok(());
         }
-        if let Ok(entries) = std::fs::read_dir(&self.path) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_str().is_some_and(|n| n.starts_with("slot-")) && entry.path().is_dir() {
-                    let child = ApplicationCgroup { path: entry.path() };
-                    child.kill(grace)?;
-                }
-            }
-        }
         write(&self.path.join("cgroup.kill"), "1")?;
         let deadline = std::time::Instant::now() + grace;
         loop {
@@ -243,18 +152,7 @@ impl ApplicationCgroup {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
-        remove_dir_when_ready(&self.path, grace)?;
-        // When the last slot cgroup leaves, remove the now-empty parent app cgroup.
-        if self
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("slot-"))
-            && let Some(parent) = self.path.parent()
-        {
-            let _ = std::fs::remove_dir(parent);
-        }
-        Ok(())
+        remove_dir_when_ready(&self.path, grace)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -433,24 +331,6 @@ fn validate_id(id: &str) -> Result<(), CgroupError> {
     Ok(())
 }
 
-fn validate_slot(slot: u32) -> Result<(), CgroupError> {
-    if slot == 0 {
-        return Err(CgroupError::Io {
-            path: PathBuf::from("slot-0"),
-            source: std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "native slot index must be >= 1",
-            ),
-        });
-    }
-    Ok(())
-}
-
-pub fn slot_cgroup_path(root: &Path, application_id: &str, slot: u32) -> PathBuf {
-    root.join(format!("sf-app-{application_id}"))
-        .join(format!("slot-{slot}"))
-}
-
 fn read(path: &Path) -> Result<String, CgroupError> {
     std::fs::read_to_string(path).map_err(|source| CgroupError::Io {
         path: path.to_path_buf(),
@@ -601,39 +481,6 @@ mod tests {
             "failed to access '/sys/fs/cgroup/self-host/cgroup.procs'"
         );
         assert_eq!(report.caused_by.len(), 1);
-    }
-
-    #[test]
-    fn slot_cgroup_nests_under_application_cgroup() {
-        let root = CgroupRoot(PathBuf::from("/sys/fs/cgroup/self-host"));
-        assert_eq!(
-            root.application("abc123").unwrap().path(),
-            Path::new("/sys/fs/cgroup/self-host/sf-app-abc123")
-        );
-        assert_eq!(
-            root.slot("abc123", 1).unwrap().path(),
-            Path::new("/sys/fs/cgroup/self-host/sf-app-abc123/slot-1")
-        );
-        assert_eq!(
-            root.slot("abc123", 3).unwrap().path(),
-            Path::new("/sys/fs/cgroup/self-host/sf-app-abc123/slot-3")
-        );
-        assert!(root.slot("abc123", 0).is_err());
-    }
-
-    #[test]
-    fn processes_collects_pids_across_slot_child_cgroups() {
-        let dir = std::env::temp_dir().join(format!("sh-cgroup-slots-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(dir.join("slot-1")).unwrap();
-        std::fs::create_dir_all(dir.join("slot-2")).unwrap();
-        std::fs::write(dir.join("cgroup.procs"), "").unwrap();
-        std::fs::write(dir.join("slot-1/cgroup.procs"), "101\n102\n").unwrap();
-        std::fs::write(dir.join("slot-2/cgroup.procs"), "201\n").unwrap();
-        let cg = ApplicationCgroup { path: dir.clone() };
-        let mut pids = cg.processes().unwrap();
-        pids.sort();
-        assert_eq!(pids, vec![101, 102, 201]);
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(target_os = "linux"))]

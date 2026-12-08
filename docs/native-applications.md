@@ -328,67 +328,63 @@ Linux uid cannot expose that retained home. Removal does not delete data.
 
 ## Parallel slots (`replicas`)
 
-An unpublished Native Application can run `N` independent parallel slots on one
-Host by setting `runtime.replicas` (default `1`, minimum `1`, maximum `64`).
-Published Web Targets bind one loopback port and therefore require
-`replicas = 1`.
+An unpublished Native Application without a Git source can run `N`
+independent parallel slots on one Host. Set `runtime.replicas` (default `1`,
+minimum `1`, maximum `64`). A published Web Target binds one loopback port, so
+it needs `replicas = 1`. A Git-backed Native Application also needs
+`replicas = 1`, because every slot would share the release checkout.
 
-### Backwards compatibility (`replicas == 1`)
+### Slot layout
 
-When `replicas` is omitted or `1`, the Platform keeps the exact legacy layout:
+Slot 1 is the Application as it runs today. Later slots sit beside it:
 
-- One s6 service directory `<root>/services/<id>` and log directory `<root>/logs/<id>`.
-- On Linux, one cgroup `<cgroup_root>/sf-app-<id>`.
-- Working directory stays `<home>` (or `<home>/<working_dir>`), and `services[0].service` stays `"main"`.
-- Logs remain unprefixed.
+| Slot | s6 service and log | Linux cgroup | Working directory |
+| ---- | ------------------ | ------------ | ----------------- |
+| 1 | `<id>` | `sf-app-<id>` | `<workdir>` |
+| `k` (2..N) | `<id>-<k>` | `sf-app-<id>-<k>` | `<workdir>/slots/<k>` |
 
-### Per-slot isolation (`replicas > 1`)
+`<workdir>` is the Application home, or `<home>/<working_dir>` when set. The
+Platform creates each `slots/<k>` directory owned by the Application Account,
+mode `0750`. With `replicas = 1` nothing changes: one service, one cgroup, and
+`services[0].service` is `"main"`.
 
-When `replicas > 1`, the Platform supervises `N` independent slots (`1..N`)
-under the Application Account `sf-app-<id>`:
+`runtime.limits` apply to each slot. Three slots with a 1 GiB memory limit can
+use 3 GiB together.
 
-- **Supervision (Linux and macOS):** Each slot gets its own s6 service
-  directory `<root>/services/<id>-slot-<slot>` and private log directory
-  `<root>/logs/<id>-slot-<slot>`.
-- **Resource limits (Linux):** Slots run in child cgroups
-  `<cgroup_root>/sf-app-<id>/slot-<slot>` under the parent Application cgroup
-  `<cgroup_root>/sf-app-<id>`, which enforces `runtime.limits` across all slots
-  together while isolating OOM teardown (`memory.oom.group = 1`) per slot.
-- **Directory isolation:** For Application-home native apps, each slot runs in
-  `<workdir>/slots/<slot>` (created and owned by the Application Account, mode
-  `0750`), so stateful workers never share files such as `.runner`, `_work`,
-  `_tool` or `_diag`. For Git-backed native apps, the process runs in the
-  release checkout while `SELF_HOST_SLOT_DIR` points to the persistent
-  `<home>/slots/<slot>` directory.
-- **Injected slot environment:** Every slot receives these reserved variables
-  (also set for `replicas == 1` with slot `1` so scripts work unchanged before
-  and after scaling):
-  - `SELF_HOST_SLOT` = `1..N`
-  - `SELF_HOST_REPLICA_INDEX` = `1..N`
-  - `SELF_HOST_REPLICAS` = `N`
-  - `SELF_HOST_SLOT_DIR` = absolute path to the slot's isolated directory
+Every slot gets these reserved Variables, also with `replicas = 1`, so a
+script works the same before and after scaling:
+
+- `SELF_HOST_SLOT` and `SELF_HOST_REPLICA_INDEX`: the slot number, `1..N`.
+- `SELF_HOST_REPLICAS`: `N` when the slot started. A running slot keeps the
+  value it started with. It sees a new count after its next restart.
+- `SELF_HOST_SLOT_DIR`: the slot's working directory.
 
 ### Scaling and single-slot targeting
 
-- **Scale up (e.g. `2 -> 4`):** Creates and starts only the new slots (`3`, `4`)
-  without restarting healthy existing slots (`1`, `2`), and updates stored slot
-  metadata in place.
-- **Scale down (e.g. `4 -> 2`):** Gracefully stops (`SIGTERM` + `stop_grace_ms`),
-  disables, and removes excess s6 slot services (`4`, `3`) without restarting
-  surviving slots. Slot directories (`slots/3`, `slots/4`) are kept on disk so
-  scaling back up preserves slot state; delete the Application with
-  `delete_data` to purge them.
-- **Transitioning `1 <-> N`:** Moving between `replicas == 1` and `replicas > 1`
-  switches symmetrically between `<id>` / `<workdir>` and `<id>-slot-1..N` /
-  `<workdir>/slots/1..N`.
-- **Targeting a single slot:** Start, stop, restart, and logs act on all slots
-  by default. Pass `--slot <n>` in the CLI, `?slot=<n>` or `{"slot": n}` in
-  the HTTP API, `"slot": n` in MCP tools (`start_app`, `stop_app`,
-  `restart_app`, `app_logs`), or use the per-slot controls in the Console
-  Summary and Logs tabs.
+- **Scale up (for example `1 -> 3`):** The Platform creates and starts slots
+  `2` and `3`. Slot 1 keeps running with the same process.
+- **Scale down (for example `3 -> 1`):** The Platform stops (`SIGTERM`, then
+  `stop_grace_ms`) and removes the services of slots `3` and `2`. Slot 1 keeps
+  running. The `slots/2` and `slots/3` directories stay on disk, so scaling up
+  again finds their state. Delete the Application with `delete_data` to
+  remove them.
+- **Stopped slots stay stopped:** A slot you stopped stays stopped when you
+  scale. New slots follow the Application's run state.
+- **Interrupted scale:** If the Platform restarts during a scale, the next boot
+  compares the s6 slot services with `replicas` and converges them.
+- **Slot-aware commands:** The Platform isolates the working directory only.
+  A command with a fixed absolute path or a fixed identity, such as one runner
+  name, makes every slot share it. Derive both from `SELF_HOST_SLOT` or
+  `SELF_HOST_SLOT_DIR`.
+- **Targeting a single slot:** Start, stop, restart, status and logs act on
+  all slots by default. Pass `--slot <n>` in the CLI, `?slot=<n>` in the HTTP
+  API, `"slot": n` in MCP tools (`start_app`, `stop_app`, `restart_app`,
+  `app_logs`, `get_app`), or use the slot controls in the Console Summary and
+  Logs tabs. An action on several slots tries every slot and reports each
+  failure by slot.
 - **Status:** `GET /apps/id/<id>` and `self-host apps status <name>` return the
-  aggregate status plus per-slot entries (`slot-1` .. `slot-N`) with `state`
-  (`running`, `stopped`, `failed`), `health`, `pid`, and `uptime_seconds`.
+  aggregate status plus one entry per slot with `slot`, `state` (`running`,
+  `stopped`, `failed`), `health`, `pid` and `uptime_seconds`.
 
 ### Example: parallel GitHub Actions self-hosted runners
 
@@ -430,7 +426,7 @@ Operate and scale the runners from the CLI:
 # Inspect aggregate health and per-slot PID/uptime
 self-host apps status github-runner
 
-# Scale up from 3 to 5 slots (slots 1..3 keep running undisturbed)
+# Scale up from 3 to 5 slots (slots 1..3 keep running)
 self-host apps scale github-runner 5
 
 # Restart or stream logs for a single slot
