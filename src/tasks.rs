@@ -477,9 +477,9 @@ async fn execute<S: StateStore>(
             revision,
         } => {
             let timeouts = crate::settings::source_timeouts(&state).await;
-            return crate::deployments::triggers::execute(
+            return Box::pin(crate::deployments::triggers::execute(
                 store, docker, routes, &id, &source, revision, timeouts,
-            )
+            ))
             .await
             .map_err(|error| ErrorReport::new(&error));
         }
@@ -510,10 +510,12 @@ async fn execute<S: StateStore>(
                 .map_err(|error| ErrorReport::new(&error));
             }
             let timeouts = crate::settings::source_timeouts(&state).await;
-            return apps::finish_git_deploy(store, docker, routes, *pending, timeouts)
-                .await
-                .map(|(_, changes)| changes)
-                .map_err(|error| ErrorReport::new(&error));
+            return Box::pin(apps::finish_git_deploy(
+                store, docker, routes, *pending, timeouts,
+            ))
+            .await
+            .map(|(_, changes)| changes)
+            .map_err(|error| ErrorReport::new(&error));
         }
         Work::DeployApplication { pending } => {
             if let Some(running) = pending.native_intent() {
