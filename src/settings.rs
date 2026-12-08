@@ -359,6 +359,17 @@ pub(crate) async fn update<S: StateStore>(
     Json(update): Json<Update>,
 ) -> Response {
     let before = current(&state).await;
+    for (key, value) in [
+        (BUILD_TIMEOUT_KEY, &update.build_timeout),
+        (IMAGE_TIMEOUT_KEY, &update.image_timeout),
+    ] {
+        if let Some(Some(text)) = value
+            && !text.trim().is_empty()
+            && let Err(message) = validate_timeout(key, text)
+        {
+            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
+        }
+    }
     if let Some(limits) = &update.native_build_limits {
         if let Err(error) =
             crate::native::git::BuildLimits::parse(&serde_json::to_vec(limits).unwrap())
@@ -375,17 +386,6 @@ pub(crate) async fn update<S: StateStore>(
                 Json(ErrorReport::plain(format!("{error:#}"))),
             )
                 .into_response();
-        }
-    }
-    for (key, value) in [
-        (BUILD_TIMEOUT_KEY, &update.build_timeout),
-        (IMAGE_TIMEOUT_KEY, &update.image_timeout),
-    ] {
-        if let Some(Some(text)) = value
-            && !text.trim().is_empty()
-            && let Err(message) = validate_timeout(key, text)
-        {
-            return (StatusCode::BAD_REQUEST, Json(ErrorReport::plain(message))).into_response();
         }
     }
     let result = match update
@@ -536,15 +536,15 @@ pub(crate) async fn update<S: StateStore>(
     if update.build_timeout.is_some() {
         changes.push(crate::audit::Change {
             setting: BUILD_TIMEOUT_KEY.into(),
-            from: describe(&before.build_timeout),
-            to: describe(&after.build_timeout),
+            from: describe_setting(&before.build_timeout, DEFAULT_BUILD_TIMEOUT),
+            to: describe_setting(&after.build_timeout, DEFAULT_BUILD_TIMEOUT),
         });
     }
     if update.image_timeout.is_some() {
         changes.push(crate::audit::Change {
             setting: IMAGE_TIMEOUT_KEY.into(),
-            from: describe(&before.image_timeout),
-            to: describe(&after.image_timeout),
+            from: describe_setting(&before.image_timeout, DEFAULT_IMAGE_TIMEOUT),
+            to: describe_setting(&after.image_timeout, DEFAULT_IMAGE_TIMEOUT),
         });
     }
     let (id, name) = subject_for(
@@ -579,6 +579,13 @@ fn describe(retention: &Retention) -> String {
     match retention.source {
         Source::Default => format!("{} (default)", retention.effective),
         _ => retention.effective.clone(),
+    }
+}
+
+fn describe_setting(retention: &Retention, default: Duration) -> String {
+    match &retention.setting {
+        Some(text) => text.clone(),
+        None => format!("{} (default)", format_duration(default)),
     }
 }
 
@@ -967,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_command_line_pins_source_timeouts_over_the_operator() {
-        let (app, state, _) = setup_with_timeouts(SourceTimeoutFlags {
+        let (app, state, store) = setup_with_timeouts(SourceTimeoutFlags {
             build: Some(Duration::from_secs(3600)),
             image: Some(Duration::from_secs(5 * 60)),
         })
@@ -992,6 +999,32 @@ mod tests {
                 build: Duration::from_secs(3600),
                 image: Duration::from_secs(5 * 60),
             }
+        );
+
+        call(&app, "PUT", json!({"buildTimeout": "30m"})).await;
+        let events: Vec<Value> = store
+            .list_audit_events()
+            .await
+            .unwrap()
+            .iter()
+            .map(|body| serde_json::from_str(body).unwrap())
+            .collect();
+        assert!(
+            events.iter().any(|event| event["changes"]
+                == json!([{"setting": "build_timeout", "from": "45m", "to": "30m"}])),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_overflowing_source_timeout_is_refused() {
+        let (app, _, _) = setup_with_timeouts(SourceTimeoutFlags::default()).await;
+        let (status, body) =
+            call(&app, "PUT", json!({"buildTimeout": "307445734561825861m"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body["error"],
+            "'307445734561825861m' is not a duration like 30s, 5m, 2h or 30d"
         );
     }
 

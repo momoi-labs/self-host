@@ -51,7 +51,7 @@ function split(text: string): { amount: string; unit: Unit } {
   return match ? { amount: match[1], unit: match[2] as Unit } : { amount: "", unit: "d" };
 }
 
-function join(amount: string, unit: Unit): string {
+function join(amount: string, unit: string): string {
   return amount.trim() ? `${amount.trim()}${unit}` : "";
 }
 
@@ -414,16 +414,26 @@ const timeoutFields: { key: TimeoutKey; id: string; label: string; hint: string;
     fallback: "10m",
   },
 ];
-const timeoutUnits = units.filter((option) => option.value !== "d");
+type TimeoutUnit = "h" | "m" | "s";
+const timeoutUnits: { value: TimeoutUnit; label: string }[] = [
+  { value: "h", label: "hours" },
+  { value: "m", label: "minutes" },
+  { value: "s", label: "seconds" },
+];
 
-function timeoutError(amount: string, unit: Unit): string | null {
+function splitTimeout(text: string): { amount: string; unit: TimeoutUnit } {
+  const match = /^(\d+)([hms])$/.exec(text.trim());
+  return match ? { amount: match[1], unit: match[2] as TimeoutUnit } : { amount: "", unit: "m" };
+}
+
+function timeoutError(amount: string, unit: TimeoutUnit): string | null {
   return timeoutProblem(join(amount, unit));
 }
 
 export function SourceBuildTimeouts({ id }: PaneProps) {
   const queryClient = useQueryClient();
   const { data: settings } = useQuery(settingsQuery);
-  const [draft, setDraft] = useState<Record<TimeoutKey, { amount: string; unit: Unit }>>({
+  const [draft, setDraft] = useState<Record<TimeoutKey, { amount: string; unit: TimeoutUnit }>>({
     buildTimeout: { amount: "", unit: "m" },
     imageTimeout: { amount: "", unit: "m" },
   });
@@ -431,11 +441,10 @@ export function SourceBuildTimeouts({ id }: PaneProps) {
   const [error, setError] = useState<string | null>(null);
 
   const read = (next: Settings) => {
-    const parts = (text: string | null) => {
-      const value = split(text ?? "");
-      return value.unit === "d" ? { amount: value.amount, unit: "m" as Unit } : value;
-    };
-    setDraft({ buildTimeout: parts(next.buildTimeout.setting), imageTimeout: parts(next.imageTimeout.setting) });
+    setDraft({
+      buildTimeout: splitTimeout(next.buildTimeout.setting ?? ""),
+      imageTimeout: splitTimeout(next.imageTimeout.setting ?? ""),
+    });
   };
   const started = useRef(false);
   useEffect(() => {
@@ -445,9 +454,9 @@ export function SourceBuildTimeouts({ id }: PaneProps) {
   }, [settings]);
 
   const value = (key: TimeoutKey) => join(draft[key].amount, draft[key].unit);
-  const changed = timeoutFields.filter(({ key }) => settings && value(key) !== (settings[key].setting ?? ""));
-  const invalid = timeoutFields.some(({ key }) => timeoutError(draft[key].amount, draft[key].unit));
   const editable = (key: TimeoutKey) => settings != null && settings[key].source !== "command-line";
+  const changed = timeoutFields.filter(({ key }) => editable(key) && value(key) !== (settings?.[key].setting ?? ""));
+  const invalid = changed.some(({ key }) => timeoutError(draft[key].amount, draft[key].unit));
 
   async function save(body: Partial<Record<TimeoutKey, string | null>>) {
     setSaving(true);
@@ -485,7 +494,7 @@ export function SourceBuildTimeouts({ id }: PaneProps) {
         <div className="form-body">
           {timeoutFields.map((field) => {
             const pinned = settings?.[field.key].source === "command-line";
-            const shown = pinned ? split(settings?.[field.key].effective ?? "") : draft[field.key];
+            const shown = pinned ? splitTimeout(settings?.[field.key].effective ?? "") : draft[field.key];
             const message = status(field.key, field.flag);
             return (
               <FormField
@@ -501,7 +510,7 @@ export function SourceBuildTimeouts({ id }: PaneProps) {
                     type="number"
                     min={1}
                     inputMode="numeric"
-                    placeholder={split(field.fallback).amount}
+                    placeholder={splitTimeout(field.fallback).amount}
                     value={shown.amount}
                     disabled={!editable(field.key) || saving}
                     onChange={(event) => setDraft({ ...draft, [field.key]: { ...draft[field.key], amount: event.target.value } })}
@@ -509,7 +518,7 @@ export function SourceBuildTimeouts({ id }: PaneProps) {
                   <Select
                     value={shown.unit}
                     disabled={!editable(field.key) || saving}
-                    onValueChange={(next) => setDraft({ ...draft, [field.key]: { ...draft[field.key], unit: next as Unit } })}
+                    onValueChange={(next) => setDraft({ ...draft, [field.key]: { ...draft[field.key], unit: next as TimeoutUnit } })}
                   >
                     <SelectTrigger aria-label="Time unit"><SelectValue /></SelectTrigger>
                     <SelectContent>
