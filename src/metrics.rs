@@ -38,18 +38,17 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
         Some(digits) => (digits, text.as_bytes()[text.len() - 1]),
         None => (text, b's'),
     };
-    let value: u64 = digits
-        .parse()
-        .map_err(|_| format!("'{text}' is not a duration like 30s, 5m, 2h or 30d"))?;
-    Ok(Duration::from_secs(
-        value
-            * match unit {
-                b'm' => 60,
-                b'h' => 3600,
-                b'd' => 86_400,
-                _ => 1,
-            },
-    ))
+    let invalid = || format!("'{text}' is not a duration like 30s, 5m, 2h or 30d");
+    let value: u64 = digits.parse().map_err(|_| invalid())?;
+    let seconds = value
+        .checked_mul(match unit {
+            b'm' => 60,
+            b'h' => 3600,
+            b'd' => 86_400,
+            _ => 1,
+        })
+        .ok_or_else(invalid)?;
+    Ok(Duration::from_secs(seconds))
 }
 
 /// What the collector runs on: how often it reads, and how much of the past

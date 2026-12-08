@@ -141,6 +141,7 @@ pub fn validate_source(
         || source.registry_credential_id.is_some()
         || source.strict_build
         || source.build_target.is_some()
+        || source.build_timeout.is_some()
     {
         return Err(crate::source::SourceError::Invalid(
             "native Git sources accept repository credentials and a context, not container build settings".into(),
@@ -625,6 +626,22 @@ pub fn run_worker(port: u16, variables: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_git_sources_refuse_a_build_timeout() {
+        let mut source: crate::source::GitSource = serde_json::from_value(serde_json::json!({
+            "repository": "https://example.com/app.git",
+            "git_ref": "main"
+        }))
+        .unwrap();
+        validate_source(&source).unwrap();
+        source.build_timeout = Some("30m".into());
+        assert!(matches!(
+            validate_source(&source),
+            Err(crate::source::SourceError::Invalid(message))
+                if message.contains("not container build settings")
+        ));
+    }
+
     #[test]
     fn build_limits_persist_atomically_and_invalid_values_preserve_saved_file() {
         let directory =
