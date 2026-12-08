@@ -95,6 +95,7 @@ pub(super) async fn compose(
     registry: Option<&Path>,
     redactions: &crate::redaction::Secrets,
     docker: &(impl DockerRuntime + ?Sized),
+    timeouts: crate::settings::SourceTimeouts,
     images: &mut BTreeMap<String, String>,
 ) -> Result<String, SourceError> {
     let canonical_checkout = checkout.canonicalize()?;
@@ -254,6 +255,7 @@ pub(super) async fn compose(
                 base_images,
                 strict: source.strict_build,
                 target: None,
+                timeouts,
             };
             let image = crate::audit::staged(
                 &format!("build-{name}"),
@@ -269,7 +271,12 @@ pub(super) async fn compose(
                 .get("image")
                 .ok_or_else(|| invalid("Compose service needs an image or build"))?;
             let image = docker
-                .pin_source_image(&string(image, "service image")?, registry, redactions)
+                .pin_source_image(
+                    &string(image, "service image")?,
+                    registry,
+                    redactions,
+                    timeouts.image,
+                )
                 .await?;
             service.insert(Value::String("image".into()), Value::String(image.clone()));
             images.insert(name, image);

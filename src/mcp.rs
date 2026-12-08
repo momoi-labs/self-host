@@ -104,7 +104,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "update_source",
-        description: "Change the Git source of a Git Application and rebuild it. A field left out keeps its value. In build_args and build_secrets, a name set to a string is added or replaced, a name set to null is removed, and other names stay. A null credential id, revision, compose_path or build_target clears it. Build input values are never returned. Returns a task id.",
+        description: "Change the Git source of a Git Application and rebuild it. A field left out keeps its value. In build_args and build_secrets, a name set to a string is added or replaced, a name set to null is removed, and other names stay. A null credential id, revision, compose_path or build_target clears it. build_timeout limits docker build, like 30m, from 1m to 6h; null uses the Platform setting. Build input values are never returned. Returns a task id.",
         scope: Scope::AppsWrite,
         input: source_input,
     },
@@ -365,6 +365,7 @@ const SOURCE_FIELDS: &[&str] = &[
     "registry_credential_id",
     "build_target",
     "strict_build",
+    "build_timeout",
 ];
 
 fn source_input() -> Value {
@@ -383,7 +384,8 @@ fn source_input() -> Value {
             "credential_id": { "type": ["string", "null"] },
             "registry_credential_id": { "type": ["string", "null"] },
             "build_target": { "type": ["string", "null"] },
-            "strict_build": { "type": "boolean" }
+            "strict_build": { "type": "boolean" },
+            "build_timeout": { "type": ["string", "null"] }
         },
         "required": ["id"],
         "additionalProperties": false
@@ -703,7 +705,7 @@ fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
                 .collect();
             if !unknown.is_empty() {
                 return Err(format!(
-                    "update_source does not take {}. update_source takes id, repository, git_ref, revision, context, dockerfile, compose_path, build_args, build_secrets, credential_id, registry_credential_id, build_target and strict_build.",
+                    "update_source does not take {}. update_source takes id, repository, git_ref, revision, context, dockerfile, compose_path, build_args, build_secrets, credential_id, registry_credential_id, build_target, strict_build and build_timeout.",
                     unknown.join(", ")
                 ));
             }

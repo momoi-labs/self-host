@@ -89,6 +89,7 @@ export type GitSource = {
   registry_credential_id?: string | null;
   strict_build?: boolean;
   build_target?: string | null;
+  build_timeout?: string | null;
 };
 
 export type GitBuild = {
@@ -458,6 +459,16 @@ export type Settings = {
     effective: string;
     source: "command-line" | "operator" | "default";
     /** The Operator's setting, kept even while the daemon flag pins the value. */
+    setting: string | null;
+  };
+  buildTimeout: {
+    effective: string;
+    source: "command-line" | "operator" | "default";
+    setting: string | null;
+  };
+  imageTimeout: {
+    effective: string;
+    source: "command-line" | "operator" | "default";
     setting: string | null;
   };
   /** Whether a restart pulls newer images when the Operator does not say. */

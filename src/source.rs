@@ -53,6 +53,8 @@ pub struct GitSource {
     /// Dockerfile stage to build instead of the last one.
     #[serde(default)]
     pub build_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_timeout: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +354,9 @@ pub fn validate(source: &GitSource) -> Result<(), SourceError> {
         if !valid_stage_name(target) {
             return Err(invalid("build target is not a valid stage name"));
         }
+    }
+    if let Some(timeout) = &source.build_timeout {
+        crate::settings::validate_timeout("build_timeout", timeout).map_err(invalid)?;
     }
     for name in source.build_args.keys().chain(source.build_secrets.keys()) {
         if !valid_input_name(name) {
@@ -885,8 +890,17 @@ pub async fn build(
     source: &GitSource,
     pinned_revision: Option<&str>,
     docker: &(impl DockerRuntime + ?Sized),
+    platform: crate::settings::SourceTimeouts,
 ) -> Result<BuiltGitRelease, SourceError> {
     validate(source)?;
+    let timeouts = crate::settings::SourceTimeouts {
+        build: source
+            .build_timeout
+            .as_deref()
+            .and_then(|text| crate::settings::validate_timeout("build_timeout", text).ok())
+            .unwrap_or(platform.build),
+        image: platform.image,
+    };
     if !valid_id(app_id) || pinned_revision.is_some_and(|revision| !valid_revision(revision)) {
         return Err(invalid(
             "Application identity or pinned revision is invalid",
@@ -975,6 +989,7 @@ pub async fn build(
                 registry_config.as_deref(),
                 &secrets,
                 docker,
+                timeouts,
                 &mut images,
             )
             .await?,
@@ -993,6 +1008,7 @@ pub async fn build(
                 registry_config,
                 &secrets,
                 docker,
+                timeouts,
             ),
         )
         .await?;
@@ -1022,6 +1038,7 @@ async fn build_dockerfile(
     registry_config: Option<PathBuf>,
     secrets: &crate::redaction::Secrets,
     docker: &(impl DockerRuntime + ?Sized),
+    timeouts: crate::settings::SourceTimeouts,
 ) -> Result<String, SourceError> {
     let context = contained_path(checkout, &source.context)?;
     let dockerfile = contained_path(checkout, &source.dockerfile)?;
@@ -1052,6 +1069,7 @@ async fn build_dockerfile(
         base_images,
         strict: source.strict_build,
         target: source.build_target.clone(),
+        timeouts,
     };
     Ok(docker.build_source(&request).await?)
 }

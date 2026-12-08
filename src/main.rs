@@ -149,6 +149,18 @@ enum Command {
         /// it the Operator's setting applies, then the default of 30d.
         #[arg(long, value_parser = parse_audit_events_max_age)]
         audit_events_max_age: Option<std::time::Duration>,
+        /// The limit on `docker build` for a source Application, from 1m to
+        /// 6h. Given here it pins the value over the console's setting; an
+        /// Application's own build timeout still wins. Without it the
+        /// Operator's setting applies, then the default of 15m.
+        #[arg(long, value_parser = parse_build_timeout)]
+        build_timeout: Option<std::time::Duration>,
+        /// The limit on `docker pull` and `docker image inspect` in a source
+        /// build, from 1m to 6h. Given here it pins the value over the
+        /// console's setting. Without it the Operator's setting applies, then
+        /// the default of 10m.
+        #[arg(long, value_parser = parse_image_timeout)]
+        image_timeout: Option<std::time::Duration>,
         /// The port the API and the console listen on, on loopback
         /// (default: 3721). SELF_HOST_LISTEN picks the address too.
         #[arg(short, long)]
@@ -573,6 +585,8 @@ async fn main() {
             no_console,
             tailnet_console,
             audit_events_max_age,
+            build_timeout,
+            image_timeout,
             port,
         }) => {
             let console_mode = console_mode_from_flags(no_console, tailnet_console);
@@ -580,7 +594,18 @@ async fn main() {
             // against each other here rather than one value at a time.
             match self_host::metrics::Window::new(monitoring_collect_interval, monitoring_max_age) {
                 Ok(window) => {
-                    run_server(window, no_dns, console_mode, audit_events_max_age, port).await
+                    let timeouts = self_host::settings::SourceTimeoutFlags {
+                        build: build_timeout,
+                        image: image_timeout,
+                    };
+                    run_server(
+                        window,
+                        no_dns,
+                        console_mode,
+                        (audit_events_max_age, timeouts),
+                        port,
+                    )
+                    .await
                 }
                 Err(error) => {
                     eprintln!("error: {error}");
@@ -593,7 +618,7 @@ async fn main() {
                 self_host::metrics::Window::default(),
                 false,
                 self_host::ConsoleMode::Default,
-                None,
+                (None, Default::default()),
                 None,
             )
             .await;
@@ -2061,6 +2086,14 @@ fn parse_audit_events_max_age(text: &str) -> Result<std::time::Duration, String>
     Ok(value)
 }
 
+fn parse_build_timeout(text: &str) -> Result<std::time::Duration, String> {
+    self_host::settings::validate_timeout("build_timeout", text)
+}
+
+fn parse_image_timeout(text: &str) -> Result<std::time::Duration, String> {
+    self_host::settings::validate_timeout("image_timeout", text)
+}
+
 fn console_mode_from_flags(no_console: bool, tailnet_console: bool) -> self_host::ConsoleMode {
     match (no_console, tailnet_console) {
         (true, false) => self_host::ConsoleMode::Disabled,
@@ -2074,7 +2107,10 @@ async fn run_server(
     window: self_host::metrics::Window,
     no_dns: bool,
     console_mode: self_host::ConsoleMode,
-    audit_events_max_age: Option<std::time::Duration>,
+    flags: (
+        Option<std::time::Duration>,
+        self_host::settings::SourceTimeoutFlags,
+    ),
     port: Option<u16>,
 ) {
     match self_host::fd_limit::raise() {
@@ -2095,7 +2131,7 @@ async fn run_server(
                 metrics.clone(),
                 Arc::new(self_host::dns_records::UnservedZone),
                 console_mode,
-                audit_events_max_age,
+                flags,
                 port,
             )
             .await;
@@ -2108,7 +2144,7 @@ async fn run_server(
                 result?;
                 anyhow::bail!("DNS server stopped unexpectedly");
             }
-            () = run_api_server(metrics.clone(), Arc::new(zone), console_mode, audit_events_max_age, port) => Ok::<(), anyhow::Error>(()),
+            () = run_api_server(metrics.clone(), Arc::new(zone), console_mode, flags, port) => Ok::<(), anyhow::Error>(()),
         }
     }
     .await;
@@ -2167,7 +2203,10 @@ async fn run_api_server(
     metrics: self_host::metrics::Metrics,
     zone: Arc<dyn self_host::dns_records::Zone>,
     console_mode: self_host::ConsoleMode,
-    audit_events_max_age: Option<std::time::Duration>,
+    flags: (
+        Option<std::time::Duration>,
+        self_host::settings::SourceTimeoutFlags,
+    ),
     port: Option<u16>,
 ) {
     let (api_key, listen_addr) = resolve_server_config(port).await;
@@ -2293,7 +2332,8 @@ async fn run_api_server(
         metrics.clone(),
         vm_runtime.clone(),
         zone,
-        audit_events_max_age,
+        flags.0,
+        flags.1,
         console_config,
     )
     .await;

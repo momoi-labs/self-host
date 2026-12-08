@@ -3125,9 +3125,10 @@ pub async fn finish_git_deploy(
     docker: &(impl DockerRuntime + ?Sized),
     routes: &(impl RouteStore + ?Sized),
     pending: PendingGitDeploy,
+    timeouts: crate::settings::SourceTimeouts,
 ) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
     let id = pending.record.id.clone();
-    let result = finish_git_deploy_inner(store, docker, routes, pending).await;
+    let result = finish_git_deploy_inner(store, docker, routes, pending, timeouts).await;
     if let Err(error) = &result
         && let Ok(current) = get_application(store, &id).await
         && current.git_build.is_none()
@@ -3146,6 +3147,7 @@ async fn finish_git_deploy_inner(
     docker: &(impl DockerRuntime + ?Sized),
     routes: &(impl RouteStore + ?Sized),
     pending: PendingGitDeploy,
+    timeouts: crate::settings::SourceTimeouts,
 ) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
     let current = get_application(store, &pending.record.id).await?;
     check_expected_git_revision(&current, pending.expected_git_revision.as_deref())?;
@@ -3169,6 +3171,7 @@ async fn finish_git_deploy_inner(
         &pending.source,
         pinned,
         docker,
+        timeouts,
     )
     .await;
     let built = match result {
@@ -5627,9 +5630,15 @@ services:
         );
         let docker = FakeDocker::new();
         assert!(
-            finish_git_deploy(&store, &docker, &FakeRoutes::new(), candidate)
-                .await
-                .is_err()
+            finish_git_deploy(
+                &store,
+                &docker,
+                &FakeRoutes::new(),
+                candidate,
+                Default::default()
+            )
+            .await
+            .is_err()
         );
         assert!(docker.built.lock().unwrap().is_empty());
         assert_eq!(

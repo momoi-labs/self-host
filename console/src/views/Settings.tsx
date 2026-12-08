@@ -28,13 +28,14 @@ import { ApiKeys } from "./settings/ApiKeys.js";
 import { Passkeys } from "./settings/Passkeys.js";
 import { BackupStorage, MaintenanceWindow } from "./settings/Backups.js";
 import { YourHost } from "./settings/DnsSetup.js";
-import { ApplicationDefaults, AuditHistory, HostAccess, NativeBuildLimits } from "./settings/General.js";
+import { ApplicationDefaults, AuditHistory, HostAccess, NativeBuildLimits, SourceBuildTimeouts } from "./settings/General.js";
 import { PublicCertificates } from "./settings/PublicCertificates.js";
 import { ScheduledTasks } from "./settings/ScheduledTasks.js";
 
 const cards: Record<SettingId, ComponentType<{ id: string }>> = {
   applications: ApplicationDefaults,
   "native-build-limits": NativeBuildLimits,
+  "build-timeouts": SourceBuildTimeouts,
   "audit-history": AuditHistory,
   "api-keys": ApiKeys,
   passkeys: Passkeys,

@@ -10,6 +10,7 @@ export const settingsSections = [
     settings: [
       { id: "applications", title: "Applications" },
       { id: "native-build-limits", title: "Native Git build limits" },
+      { id: "build-timeouts", title: "Docker build timeouts" },
       { id: "audit-history", title: "Audit history" },
     ],
   },

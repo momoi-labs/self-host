@@ -25,6 +25,7 @@ fn source(repository: String) -> GitSource {
         registry_credential_id: None,
         strict_build: false,
         build_target: None,
+        build_timeout: None,
     }
 }
 
@@ -345,9 +346,16 @@ async fn git_builds_pin_revision_and_materialize_compose_inputs() {
     let source = source(repository);
     let docker = FakeDocker::new();
     let storage = workspace.0.join("private");
-    let built = build(&storage, "fixture-app", &source, None, &docker)
-        .await
-        .unwrap();
+    let built = build(
+        &storage,
+        "fixture-app",
+        &source,
+        None,
+        &docker,
+        Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(built.build.revision, first);
     assert!(built.image.starts_with("sha256:"));
     std::fs::write(repo.join("second"), "new revision").unwrap();
@@ -356,19 +364,33 @@ async fn git_builds_pin_revision_and_materialize_compose_inputs() {
     let second = git(&repo, &["rev-parse", "HEAD"]);
     assert_ne!(first, second);
     assert_eq!(
-        build(&storage, "fixture-app", &source, Some(&first), &docker)
-            .await
-            .unwrap()
-            .build
-            .revision,
+        build(
+            &storage,
+            "fixture-app",
+            &source,
+            Some(&first),
+            &docker,
+            Default::default()
+        )
+        .await
+        .unwrap()
+        .build
+        .revision,
         first
     );
     assert_eq!(
-        build(&storage, "fixture-app", &source, None, &docker)
-            .await
-            .unwrap()
-            .build
-            .revision,
+        build(
+            &storage,
+            "fixture-app",
+            &source,
+            None,
+            &docker,
+            Default::default()
+        )
+        .await
+        .unwrap()
+        .build
+        .revision,
         second
     );
     let mut compose_source = source.clone();
@@ -379,6 +401,7 @@ async fn git_builds_pin_revision_and_materialize_compose_inputs() {
         &compose_source,
         Some(&first),
         &docker,
+        Default::default(),
     )
     .await
     .unwrap();
@@ -429,6 +452,7 @@ async fn compose_rejects_build_and_env_file_escapes_root_and_host_mounts() {
                 None,
                 &crate::redaction::Secrets::default(),
                 &docker,
+                Default::default(),
                 &mut images
             )
             .await
@@ -655,9 +679,16 @@ async fn git_metadata_resolves_head_branches_tags_shas_and_ambiguities() {
             let docker = FakeDocker::new();
             let mut input = source(repository);
             input.git_ref = git_ref;
-            build(&storage, "meta-app", &input, pinned.as_deref(), &docker)
-                .await
-                .unwrap();
+            build(
+                &storage,
+                "meta-app",
+                &input,
+                pinned.as_deref(),
+                &docker,
+                Default::default(),
+            )
+            .await
+            .unwrap();
             let args = docker.source_build_args.lock().unwrap().pop().unwrap();
             assert!(!args.contains_key("SOURCE_COMMIT"));
             args
@@ -863,9 +894,16 @@ async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose()
             .insert(format!("USER_ARG_{index}"), format!("val-{index}"));
     }
     let docker = FakeDocker::new();
-    build(&storage, "limit-app", &dockerfile_source, None, &docker)
-        .await
-        .unwrap();
+    build(
+        &storage,
+        "limit-app",
+        &dockerfile_source,
+        None,
+        &docker,
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let args = docker.source_build_args.lock().unwrap().pop().unwrap();
     assert_eq!(args.len(), 131);
     assert_eq!(
@@ -889,9 +927,16 @@ async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose()
         .build_args
         .insert("SELF_HOST_GIT_TAG".into(), "custom-tag".into());
     let docker = FakeDocker::new();
-    build(&storage, "override-app", &override_source, None, &docker)
-        .await
-        .unwrap();
+    build(
+        &storage,
+        "override-app",
+        &override_source,
+        None,
+        &docker,
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let args = docker.source_build_args.lock().unwrap().pop().unwrap();
     assert_eq!(
         args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
@@ -912,9 +957,16 @@ async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose()
         .build_args
         .insert("SELF_HOST_GIT_COMMIT".into(), "from-user".into());
     let docker = FakeDocker::new();
-    build(&storage, "compose-app", &compose_source, None, &docker)
-        .await
-        .unwrap();
+    build(
+        &storage,
+        "compose-app",
+        &compose_source,
+        None,
+        &docker,
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let args = docker.source_build_args.lock().unwrap().pop().unwrap();
     assert_eq!(
         args.get("SELF_HOST_GIT_COMMIT").map(String::as_str),
@@ -965,6 +1017,7 @@ async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose()
         None,
         &crate::redaction::Secrets::default(),
         &docker,
+        Default::default(),
         &mut images,
     )
     .await
@@ -999,11 +1052,83 @@ async fn git_metadata_build_arg_precedence_and_limit_in_dockerfile_and_compose()
             None,
             &crate::redaction::Secrets::default(),
             &docker,
+            Default::default(),
             &mut images,
         )
         .await
         .is_err()
     );
 
+    server.abort();
+}
+
+#[test]
+fn a_build_timeout_must_be_between_a_minute_and_six_hours() {
+    let mut source = source("https://example.invalid/repo.git".into());
+    source.build_timeout = Some("45m".into());
+    assert!(validate(&source).is_ok());
+    for text in ["0", "0m", "30s", "7h", "soon"] {
+        source.build_timeout = Some(text.into());
+        assert!(validate(&source).is_err(), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn the_application_build_timeout_wins_and_images_keep_the_platform_limit() {
+    let workspace = workspace();
+    let repo = workspace.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("Dockerfile"), "FROM alpine:3.21\nUSER 1001\n").unwrap();
+    std::fs::write(
+        repo.join("compose.yaml"),
+        "services:\n  web:\n    build: .\n  cache:\n    image: redis:7\n    user: \"1001\"\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+    let (repository, server) = fixture_server(workspace.0.clone()).await;
+    let storage = workspace.0.join("private");
+    let minutes = |value: u64| std::time::Duration::from_secs(value * 60);
+    let platform = crate::settings::SourceTimeouts {
+        build: minutes(20),
+        image: minutes(3),
+    };
+
+    let mut input = source(repository);
+    let docker = FakeDocker::new();
+    build(&storage, "platform-app", &input, None, &docker, platform)
+        .await
+        .unwrap();
+    assert_eq!(
+        *docker.source_timeouts.lock().unwrap(),
+        [("build", minutes(20)), ("image", minutes(3))]
+    );
+
+    input.build_timeout = Some("45m".into());
+    let docker = FakeDocker::new();
+    build(&storage, "override-app", &input, None, &docker, platform)
+        .await
+        .unwrap();
+    assert_eq!(
+        *docker.source_timeouts.lock().unwrap(),
+        [("build", minutes(45)), ("image", minutes(3))]
+    );
+
+    input.compose_path = Some("compose.yaml".into());
+    let docker = FakeDocker::new();
+    build(&storage, "compose-app", &input, None, &docker, platform)
+        .await
+        .unwrap();
+    let mut limits = docker.source_timeouts.lock().unwrap().clone();
+    limits.sort();
+    assert_eq!(
+        limits,
+        [
+            ("build", minutes(45)),
+            ("image", minutes(3)),
+            ("pull", minutes(3))
+        ]
+    );
     server.abort();
 }

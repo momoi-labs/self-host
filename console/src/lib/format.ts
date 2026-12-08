@@ -29,3 +29,10 @@ export function formatAgo(iso: string, now: number = Date.now()): string {
   }
   return `${value} year${value === 1 ? "" : "s"} ago`;
 }
+
+export function timeoutProblem(text: string): string | null {
+  const match = /^(\d+)([smh])$/.exec(text.trim());
+  if (!text.trim()) return null;
+  const seconds = match ? Number(match[1]) * { s: 1, m: 60, h: 3600 }[match[2] as "s" | "m" | "h"] : 0;
+  return seconds >= 60 && seconds <= 6 * 3600 ? null : "Use a value from 1 minute to 6 hours, like 30m or 2h.";
+}
