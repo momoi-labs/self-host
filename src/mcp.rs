@@ -32,9 +32,9 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_app",
-        description: "Show one Application by its id.",
+        description: "Show one Application by its id, or one slot of a multi-replica native Application when 'slot' is set.",
         scope: Scope::Read,
-        input: app_id,
+        input: app_status_input,
     },
     Tool {
         name: "list_databases",
@@ -231,6 +231,21 @@ fn app_lifecycle_input() -> Value {
                 "minimum": 1,
                 "maximum": crate::native::lifecycle::MAX_REPLICAS,
                 "description": "Optional 1-based slot index to target on a native Application"
+            }
+        }),
+        &["id"],
+    )
+}
+
+fn app_status_input() -> Value {
+    object(
+        json!({
+            "id": { "type": "string", "description": "The Application's id" },
+            "slot": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": crate::native::lifecycle::MAX_REPLICAS,
+                "description": "Optional 1-based slot index of a native Application"
             }
         }),
         &["id"],
@@ -597,11 +612,13 @@ fn optional_slot(args: &Value) -> Result<Option<u32>, String> {
 fn request_for(tool: &str, args: &Value) -> Result<Call, String> {
     Ok(match tool {
         "list_apps" | "list_databases" => call(Method::GET, "/apps".into(), None),
-        "get_app" => call(
-            Method::GET,
-            format!("/apps/id/{}", segment(args, "id")?),
-            None,
-        ),
+        "get_app" => {
+            let mut path = format!("/apps/id/{}", segment(args, "id")?);
+            if let Some(slot) = optional_slot(args)? {
+                path.push_str(&format!("?slot={slot}"));
+            }
+            call(Method::GET, path, None)
+        }
         "get_database" => call(
             Method::GET,
             format!("/databases/{}", segment(args, "id")?),

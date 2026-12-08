@@ -13,9 +13,11 @@ import { formatBytes } from "../lib/format.js";
 import { databaseQuery } from "../lib/queries.js";
 import { kindIcon, redirectFrom, redirectTo, routesOf, targetOf } from "../lib/routes.js";
 import { statusLabel } from "../lib/status.js";
+import { waitForTask } from "../lib/tasks.js";
 import type { App, GitInspection, Inspection } from "../lib/types.js";
 import { useNativeCapabilities } from "../lib/useNativeCapabilities.js";
 import { useStoredLayout } from "../lib/useStoredLayout.js";
+import { fetchEvents } from "../lib/useEvents.js";
 import { addressesOf, canGrant, consumersOf, providersOf } from "../lib/privateAccess.js";
 import { copyText } from "../lib/clipboard.js";
 import { definitionOf, describeDefinition } from "./DefinitionPicker.js";
@@ -255,11 +257,6 @@ export function AppSummary({ app, apps, dnsSuffix, busy, reload, onOpenConfigura
       </Diagram>
 
       <PaneGrid aria-label={`${app.name} summary`} defaultLayout={layout} onLayoutChange={saveLayout}>
-        {native && ((native.replicas ?? 1) > 1 || (app.services ?? []).some((s) => s.slot != null)) ? (
-          <GridPane id="slots" title="Slots" size={12} newRow frame="none" actions={edit}>
-            <NativeSlots app={app} busy={busy} reload={reload} />
-          </GridPane>
-        ) : null}
         {native ? (
           <GridPane id="start-command" title={native.worker ? "Worker or static site" : "Start command"} size={12} frame="none" actions={<>
             {app.git_build ? <Button size="sm" variant="ghost" disabled={busy} onClick={onRebuild}>Rebuild</Button> : null}
@@ -431,8 +428,11 @@ function NativeSlots({ app, busy, reload }: { app: App; busy: boolean; reload: (
         notify("danger", `Slot ${slot} ${verb} failed`, await failureOf(response));
         return;
       }
+      const accepted = await response.json() as { task_id: string };
+      const outcome = await waitForTask(accepted.task_id, { events: fetchEvents });
       await reload();
-      notify("success", `Slot ${slot} ${verb} queued`);
+      if (outcome.status === "failed") notify("danger", `Slot ${slot} ${verb} failed`, outcome.error);
+      else notify("success", `Slot ${slot} ${verb} done`);
     } catch {
       notify("danger", `Slot ${slot} ${verb} failed`);
     } finally {

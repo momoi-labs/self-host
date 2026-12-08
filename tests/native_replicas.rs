@@ -21,7 +21,7 @@ use self_host::apps::ApplicationRecord;
 use self_host::docker::FakeDocker;
 use self_host::metrics::Metrics;
 use self_host::native::lifecycle::{
-    NativeRuntime, desired_slots, plan_reconcile, slot_paths, validate_slot_target,
+    NativeRuntime, desired_slots, plan_reconcile, slot_working_dir, validate_slot_target,
 };
 use self_host::native::supervision::{
     ServiceStatus, SlotStatus, slot_environment, slot_service_id,
@@ -68,8 +68,13 @@ struct FakeState {
     dirs_on_disk: Vec<PathBuf>,
 }
 
-/// Simulates `S6Runtime` slot reconciliation, env injection, directory
-/// isolation, and per-slot lifecycle without needing root or s6.
+/// Slot 1 is the legacy `<id>` service, keyed `None` like `desired_slots`.
+fn key(slot: u32) -> Option<u32> {
+    (slot > 1).then_some(slot)
+}
+
+/// Records what the API forwards to the native runtime. Real process and
+/// environment behavior is covered against s6 in `native_supervision_linux`.
 struct FakeNativeRuntime {
     state: Mutex<FakeState>,
 }
@@ -127,7 +132,7 @@ impl NativeRuntime for FakeNativeRuntime {
             .unwrap_or_default();
 
         let plan = plan_reconcile(&existing, &desired, |slot| {
-            let (wd, sd) = slot_paths(&home, &base_workdir, record.git.is_some(), replicas, slot);
+            let wd = slot_working_dir(&base_workdir, slot);
             guard
                 .slots
                 .get(&record.id)
@@ -135,7 +140,6 @@ impl NativeRuntime for FakeNativeRuntime {
                 .is_some_and(|existing_slot| {
                     existing_slot.command == def.command
                         && existing_slot.working_dir == wd
-                        && existing_slot.slot_dir == sd
                         && existing_slot
                             .env
                             .iter()
@@ -163,12 +167,6 @@ impl NativeRuntime for FakeNativeRuntime {
         for &slot in &plan.keep_in_place {
             if let Some(entry) = app_slots.get_mut(&slot) {
                 entry.replicas = replicas;
-                // Update SELF_HOST_REPLICAS in stored env without restarting
-                for (k, v) in &mut entry.env {
-                    if k == "SELF_HOST_REPLICAS" {
-                        *v = replicas.to_string();
-                    }
-                }
                 if running && !(entry.running && entry.ready && entry.intended_running) {
                     entry.running = true;
                     entry.ready = true;
@@ -189,9 +187,9 @@ impl NativeRuntime for FakeNativeRuntime {
 
         // Replace changed slots or prepare new slots
         for &slot in plan.replace.iter().chain(plan.prepare.iter()) {
-            let (working_dir, slot_dir) =
-                slot_paths(&home, &base_workdir, record.git.is_some(), replicas, slot);
-            if replicas > 1 {
+            let working_dir = slot_working_dir(&base_workdir, slot);
+            let slot_dir = working_dir.clone();
+            if slot.is_some() {
                 created_dirs.push(slot_dir.clone());
             }
             let mut full_env = env.clone();
@@ -236,7 +234,7 @@ impl NativeRuntime for FakeNativeRuntime {
             bail!("not prepared");
         };
         let keys: Vec<Option<u32>> = match slot {
-            Some(k) => vec![if replicas <= 1 { None } else { Some(k) }],
+            Some(k) => vec![key(k)],
             None => desired_slots(replicas),
         };
         for key in keys {
@@ -255,13 +253,13 @@ impl NativeRuntime for FakeNativeRuntime {
     }
 
     async fn stop(&self, record: &ApplicationRecord, slot: Option<u32>) -> Result<()> {
-        let replicas = validate_slot_target(record, slot)?;
+        validate_slot_target(record, slot)?;
         let mut guard = self.state.lock().unwrap();
         let Some(app_slots) = guard.slots.get_mut(&record.id) else {
             return Ok(());
         };
         let keys: Vec<Option<u32>> = match slot {
-            Some(k) => vec![if replicas <= 1 { None } else { Some(k) }],
+            Some(k) => vec![key(k)],
             None => app_slots.keys().copied().collect(),
         };
         for key in keys {
@@ -321,11 +319,12 @@ impl NativeRuntime for FakeNativeRuntime {
                     uptime_seconds: entry.uptime_seconds,
                     exit_code: if entry.running { None } else { Some(0) },
                 }],
+                stale_slots: false,
             });
         }
         let mut slots = Vec::new();
         for k in 1..=replicas {
-            if let Some(entry) = app_slots.get(&Some(k)) {
+            if let Some(entry) = app_slots.get(&key(k)) {
                 slots.push(SlotStatus {
                     slot: k,
                     running: entry.running,
@@ -540,9 +539,19 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
     let slots = native.snapshot(&id);
     assert_eq!(slots.len(), 2);
     for k in 1..=2_u32 {
-        let s = &slots[&Some(k)];
-        assert_eq!(s.service_id, format!("{id}-slot-{k}"));
-        let expected_dir = format!("/var/lib/self-host/native-data/{id}/runner/slots/{k}");
+        let s = &slots[&key(k)];
+        let (expected_id, expected_dir) = if k == 1 {
+            (
+                id.clone(),
+                format!("/var/lib/self-host/native-data/{id}/runner"),
+            )
+        } else {
+            (
+                format!("{id}-{k}"),
+                format!("/var/lib/self-host/native-data/{id}/runner/slots/{k}"),
+            )
+        };
+        assert_eq!(s.service_id, expected_id);
         assert_eq!(s.working_dir, PathBuf::from(&expected_dir));
         assert_eq!(s.slot_dir, PathBuf::from(&expected_dir));
         assert!(s.env.contains(&("SELF_HOST_SLOT".into(), k.to_string())));
@@ -553,7 +562,7 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
         assert!(s.env.contains(&("SELF_HOST_REPLICAS".into(), "2".into())));
         assert!(s.env.contains(&("SELF_HOST_SLOT_DIR".into(), expected_dir)));
     }
-    let pid1_before = slots[&Some(1)].pid.unwrap();
+    let pid1_before = slots[&None].pid.unwrap();
     let pid2_before = slots[&Some(2)].pid.unwrap();
 
     // Check GET /apps/id/{id} aggregate + per-slot status
@@ -587,8 +596,8 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
 
     let slots_after_up = native.snapshot(&id);
     assert_eq!(slots_after_up.len(), 4);
-    assert_eq!(slots_after_up[&Some(1)].pid, Some(pid1_before));
-    assert_eq!(slots_after_up[&Some(1)].starts, 1);
+    assert_eq!(slots_after_up[&None].pid, Some(pid1_before));
+    assert_eq!(slots_after_up[&None].starts, 1);
     assert_eq!(slots_after_up[&Some(2)].pid, Some(pid2_before));
     assert_eq!(slots_after_up[&Some(2)].starts, 1);
     assert_eq!(slots_after_up[&Some(3)].starts, 1);
@@ -622,7 +631,7 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
     assert_eq!(event["status"], "completed", "{event}");
     let slots_after_start2 = native.snapshot(&id);
     assert!(slots_after_start2[&Some(2)].running);
-    assert_eq!(slots_after_start2[&Some(1)].pid, Some(pid1_before));
+    assert_eq!(slots_after_start2[&None].pid, Some(pid1_before));
     let pid2_restarted = slots_after_start2[&Some(2)].pid.unwrap();
     assert_ne!(pid2_restarted, pid2_before);
 
@@ -639,8 +648,21 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
     let event = wait_task(&router, restarted_slot3["task_id"].as_str().unwrap()).await;
     assert_eq!(event["status"], "completed", "{event}");
     let slots_after_r3 = native.snapshot(&id);
-    assert_eq!(slots_after_r3[&Some(1)].pid, Some(pid1_before));
+    assert_eq!(slots_after_r3[&None].pid, Some(pid1_before));
     assert_ne!(slots_after_r3[&Some(3)].pid.unwrap(), pid3_before);
+
+    // Status of one slot
+    let (s_slot, one_slot) = api(&router, "GET", &format!("/apps/id/{id}?slot=2"), None).await;
+    assert_eq!(s_slot, StatusCode::OK, "{one_slot}");
+    let only = one_slot["services"].as_array().unwrap();
+    assert_eq!(only.len(), 1);
+    assert_eq!(only[0]["slot"], 2);
+    assert_eq!(
+        api(&router, "GET", &format!("/apps/id/{id}?slot=9"), None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 
     // Logs: aggregate (prefixed) vs single slot (?slot=2)
     let (s_all, logs_all) = api(&router, "GET", &format!("/apps/id/{id}/logs"), None).await;
@@ -707,9 +729,9 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
 
     let slots_after_down = native.snapshot(&id);
     assert_eq!(slots_after_down.len(), 2);
-    assert_eq!(slots_after_down[&Some(1)].pid, Some(pid1_before));
+    assert_eq!(slots_after_down[&None].pid, Some(pid1_before));
     assert_eq!(slots_after_down[&Some(2)].pid, Some(pid2_restarted));
-    // Slot directories 3 and 4 remain on disk!
+    // Slot directories 3 and 4 remain on disk.
     let dirs = native.dirs();
     assert!(dirs.contains(&PathBuf::from(format!(
         "/var/lib/self-host/native-data/{id}/runner/slots/3"
@@ -718,7 +740,7 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
         "/var/lib/self-host/native-data/{id}/runner/slots/4"
     ))));
 
-    // 5. Scale down 2 -> 1: returns to legacy single-slot service `<id>`
+    // 5. Scale down 2 -> 1: slot 1 keeps running as `<id>`.
     updated_runtime["replicas"] = json!(1);
     let (status, to_one) = api(
         &router,
@@ -733,7 +755,7 @@ async fn multi_slot_isolation_scale_up_scale_down_and_single_slot_targeting() {
 
     let slots_at_one = native.snapshot(&id);
     assert_eq!(slots_at_one.len(), 1);
-    assert!(slots_at_one.contains_key(&None));
+    assert_eq!(slots_at_one[&None].pid, Some(pid1_before));
     let (_, app_at_one) = api(&router, "GET", &format!("/apps/id/{id}"), None).await;
     assert_eq!(app_at_one["services"][0]["service"], "main");
 }
@@ -830,7 +852,7 @@ async fn mcp_tools_deploy_scale_target_slot_and_stream_slot_logs() {
     assert_eq!(wait_task(&router, task_id).await["status"], "completed");
 
     // 3. update_app with { id, replicas: 3 } scales without restarting slots 1 & 2
-    let pid1 = native.snapshot(&id)[&Some(1)].pid.unwrap();
+    let pid1 = native.snapshot(&id)[&None].pid.unwrap();
     let scaled = mcp(
         &router,
         "tools/call",
@@ -846,7 +868,7 @@ async fn mcp_tools_deploy_scale_target_slot_and_stream_slot_logs() {
         .unwrap();
     assert_eq!(wait_task(&router, scale_task).await["status"], "completed");
     assert_eq!(native.snapshot(&id).len(), 3);
-    assert_eq!(native.snapshot(&id)[&Some(1)].pid, Some(pid1));
+    assert_eq!(native.snapshot(&id)[&None].pid, Some(pid1));
 
     // 4. stop_app with slot = 2 stops only slot 2
     let stopped = mcp(
@@ -863,7 +885,7 @@ async fn mcp_tools_deploy_scale_target_slot_and_stream_slot_logs() {
         .as_str()
         .unwrap();
     assert_eq!(wait_task(&router, stop_task).await["status"], "completed");
-    assert!(native.snapshot(&id)[&Some(1)].running);
+    assert!(native.snapshot(&id)[&None].running);
     assert!(!native.snapshot(&id)[&Some(2)].running);
     assert!(native.snapshot(&id)[&Some(3)].running);
 

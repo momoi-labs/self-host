@@ -66,7 +66,7 @@ pub fn parse_ps(output: &str) -> Vec<Process> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn under_runner(processes: Vec<Process>, application_id: &str) -> Vec<Process> {
     let single = format!("/services/{application_id}");
-    let slot_prefix = format!("/services/{application_id}-slot-");
+    let slot_prefix = format!("/services/{application_id}-");
     let mut parents: Vec<u32> = processes
         .iter()
         .filter(|p| {
@@ -246,11 +246,11 @@ mod tests {
     #[test]
     fn macos_multi_slot_tree_collects_all_slot_runners() {
         let output = "  PID  PPID USER %CPU RSS ARGS\n\
-            100 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456-slot-1\n\
+            100 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456\n\
             101 100 sf-app-runner123456 1.0 1000 ./run.sh\n\
-            200 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456-slot-2\n\
+            200 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/runner123456-2\n\
             201 200 sf-app-runner123456 2.0 2000 ./run.sh\n\
-            300 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/otherapp0000-slot-1\n\
+            300 1 root 0.0 900 /Library/PrivilegedHelperTools/dev.momoi.self-host native-run --service /Library/Application Support/self-host/native/services/otherapp0000-2\n\
             301 300 sf-app-otherapp0000 0.5 500 ./other\n";
         let tree = under_runner(parse_ps(output), "runner123456");
         assert_eq!(
