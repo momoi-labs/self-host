@@ -79,7 +79,7 @@ export function GitUpdateDialog({ app, onClose, onDeploy, onRebuild }: {
                 : "Check the saved repository, then build the selected version."}
         </DialogDescription>
       </DialogHeader>
-      <DialogBody>
+      <DialogBody className="update-body">
         <div className="stack">
           {checking ? <Skeleton className="update-skeleton" /> : null}
           {failure ? <Failure failure={failure} /> : null}
@@ -90,21 +90,23 @@ export function GitUpdateDialog({ app, onClose, onDeploy, onRebuild }: {
               <KVKey>Checked</KVKey><KVValue>just now</KVValue>
             </KV>
           ) : candidate ? (
-            <ol className="commit-timeline" aria-label="Commits to deploy">
-              {commits.map((commit) => (
-                <li key={commit.revision}>
-                  <code>{commit.revision.slice(0, 7)}</code>
-                  <span>{commit.subject}</span>
-                  <span className="muted">{commit.author} · {formatAgo(commit.date)}</span>
+            <div className="update-commits" tabIndex={0}>
+              <ol className="commit-timeline" aria-label="Commits to deploy">
+                {commits.map((commit) => (
+                  <li key={commit.revision}>
+                    <code>{commit.revision.slice(0, 7)}</code>
+                    <span>{commit.subject}</span>
+                    <span className="muted">{commit.author} · {formatAgo(commit.date)}</span>
+                  </li>
+                ))}
+                {history && !history.complete ? <li className="is-more"><span className="muted">Older commits not shown</span></li> : null}
+                <li className="is-deployed">
+                  <code>{current?.slice(0, 7)}</code>
+                  <span className="muted">Deployed now</span>
+                  <StatusBadge tone="success">Deployed</StatusBadge>
                 </li>
-              ))}
-              {history && !history.complete ? <li className="is-more"><span className="muted">Older commits not shown</span></li> : null}
-              <li className="is-deployed">
-                <code>{current?.slice(0, 7)}</code>
-                <span className="muted">Deployed now</span>
-                <StatusBadge tone="success">Deployed</StatusBadge>
-              </li>
-            </ol>
+              </ol>
+            </div>
           ) : null}
           {changingRef ? (
             <div className="update-ref">
