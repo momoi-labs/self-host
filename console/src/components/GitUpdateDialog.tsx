@@ -69,7 +69,7 @@ export function GitUpdateDialog({ app, onClose, onDeploy, onRebuild }: {
   const close = () => { ++generation.current; onClose(); };
 
   return <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
-    <DialogContent>
+    <DialogContent className="update-dialog">
       <DialogHeader>
         <DialogTitle>Update {app.name}</DialogTitle>
         <DialogDescription>
@@ -90,8 +90,8 @@ export function GitUpdateDialog({ app, onClose, onDeploy, onRebuild }: {
               <KVKey>Checked</KVKey><KVValue>just now</KVValue>
             </KV>
           ) : candidate ? (
-            <div className="update-commits" tabIndex={0}>
-              <ol className="commit-timeline" aria-label="Commits to deploy">
+            <div className="update-commits" tabIndex={0} role="region" aria-label="Commits to deploy">
+              <ol className="commit-timeline">
                 {commits.map((commit) => (
                   <li key={commit.revision}>
                     <code>{commit.revision.slice(0, 7)}</code>
@@ -116,7 +116,7 @@ export function GitUpdateDialog({ app, onClose, onDeploy, onRebuild }: {
               <Button size="sm" disabled={checking || !gitRef.trim()} onClick={() => void check(gitRef)}>Check</Button>
             </div>
           ) : null}
-          {app.git?.revision ? <p className="muted">Updating follows {ref} and removes the saved commit pin.</p> : null}
+          {app.git?.revision ? <p className="muted update-pin">Updating follows {ref} and removes the saved commit pin.</p> : null}
           <p className="muted t-label">Uses the saved configuration. A failed build keeps the current release.</p>
         </div>
       </DialogBody>
