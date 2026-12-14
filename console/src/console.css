@@ -749,7 +749,7 @@ button.group-line:hover .group-name > .mono { text-decoration: underline; }
 .kiso-react-dialog.update-dialog > .update-body { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
 .update-body > .stack { display: contents; }
 .update-body > .stack > * { flex-shrink: 0; min-width: 0; }
-.update-body > .stack > .update-commits { overflow-y: auto; padding-inline-start: var(--spacing-sm); }
+.update-body > .stack > .update-commits { overflow-y: auto; padding-inline-start: var(--spacing-sm); max-block-size: 22rem; }
 .update-body > .stack > .update-commits:has(> .commit-timeline > li:nth-child(4)) { flex-shrink: 1; min-height: 10rem; }
 .update-dialog :is([data-slot="dialog-description"], .update-pin, .commit-timeline) { overflow-wrap: anywhere; }
 .update-commits:focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
