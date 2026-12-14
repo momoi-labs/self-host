@@ -747,14 +747,12 @@ button.group-line:hover .group-name > .mono { text-decoration: underline; }
 .update-change-ref { margin-inline-end: auto; }
 .update-dialog > :is([data-slot="dialog-header"], [data-slot="dialog-footer"]) { flex-shrink: 0; }
 .kiso-react-dialog.update-dialog > .update-body { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
-.update-body > .stack { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.update-body > .stack { display: contents; }
 .update-body > .stack > * { flex-shrink: 0; min-width: 0; }
-.update-body > .stack > .update-commits { flex-shrink: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-inline-start: var(--spacing-sm); }
+.update-body > .stack > .update-commits { overflow-y: auto; padding-inline-start: var(--spacing-sm); }
+.update-body > .stack > .update-commits:has(> .commit-timeline > li:nth-child(4)) { flex-shrink: 1; min-height: 10rem; }
 .update-dialog :is([data-slot="dialog-description"], .update-pin, .commit-timeline) { overflow-wrap: anywhere; }
 .update-commits:focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
-@media (max-height: 520px) {
-  .update-body > .stack > .update-commits { flex-shrink: 0; overflow-y: visible; }
-}
 
 /* A scheduled task: its name over what it does, and when it runs, side by side. */
 .schedule-task { display: grid; gap: 2px; }
