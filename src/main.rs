@@ -2412,7 +2412,10 @@ async fn serve_proxy(
     let config = self_host::proxy::ProxyConfig {
         cert_path: self_host::tls::cert_path(),
         key_path: self_host::tls::key_path(),
-        bind_ip: std::net::IpAddr::from([0, 0, 0, 0]),
+        bind_ip: env::var("SELF_HOST_PROXY_BIND_IP")
+            .unwrap_or_else(|_| "0.0.0.0".into())
+            .parse()
+            .context("invalid SELF_HOST_PROXY_BIND_IP")?,
         https_port: env_port("SELF_HOST_PROXY_HTTPS_PORT", 443),
         http_port: env_port("SELF_HOST_PROXY_HTTP_PORT", 80),
         console_hostname: matches!(console_mode, self_host::ConsoleMode::Default)
