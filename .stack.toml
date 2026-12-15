@@ -1,0 +1,6 @@
+build = "mise:stack:build"
+serve = "mise:stack:serve"
+login = "mise:stack:login"
+cli = "mise:stack:cli"
+smoke = "mise:stack:smoke"
+down = "mise:stack:down"
