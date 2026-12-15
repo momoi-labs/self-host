@@ -24,3 +24,21 @@ run = [
 description = "Build this checkout for a Rex host and install it there"
 run = "bash scripts/deploy-snapshot.sh"
 tools = { zig = "0.13.0", "github:rust-cross/cargo-zigbuild" = "0.24.1" }
+
+[tasks."stack:build"]
+run = ["cd console && npm ci && npm run build", "cargo build --bin self-host"]
+
+[tasks."stack:serve"]
+run = "exec setpriv --pdeathsig TERM node scripts/stack/server.cjs serve"
+
+[tasks."stack:login"]
+run = "node scripts/stack/console.cjs login"
+
+[tasks."stack:cli"]
+run = "node scripts/stack/console.cjs cli"
+
+[tasks."stack:smoke"]
+run = "node scripts/stack/console.cjs smoke"
+
+[tasks."stack:down"]
+run = "node scripts/stack/server.cjs down"
