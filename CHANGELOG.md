@@ -1,5 +1,16 @@
 # self-host
 
+## 0.29.1
+
+### Patch Changes
+
+- 64fb518: The Update dialog of a Git Application stays usable when the app is many
+  commits behind. The header and the buttons stay in place, the commit list
+  scrolls inside the dialog, and Change branch or tag shows its field without
+  scrolling past every commit.
+- 53beead: An Application stays online when a deploy fails before replacing or stopping
+  its containers. The console shows "Last deploy failed" and offers Retry.
+
 ## 0.29.0
 
 ### Minor Changes
