@@ -531,6 +531,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_middleware_logs_otel_fields_redacts_query_and_echoes_headers() {
+        if crate::tests::ran_in_child_process() {
+            return;
+        }
+
         let router = Router::new()
             .route("/ok", get(|| async { "hello" }))
             .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
