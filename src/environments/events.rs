@@ -87,6 +87,7 @@ pub async fn append(id: &str, action: &str, text: &str) {
         return;
     };
     let _ = handle.write_all(buffer.as_bytes()).await;
+    let _ = handle.flush().await;
 }
 
 /// The whole history of one machine would be a surprise to read and to serve,

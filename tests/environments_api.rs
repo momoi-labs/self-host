@@ -523,17 +523,21 @@ async fn an_unknown_runner_never_starts_create() {
         Some(json!({"request_id":"unknown-1", "config":config("alpha")})),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(calls.lock().await.is_empty());
     assert_eq!(created["operation"]["status"], "running");
-    let (status, current) = request(
-        &app,
-        Method::GET,
-        &format!("/virtual-machines/{}", created["id"].as_str().unwrap()),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let path = format!("/virtual-machines/{}", created["id"].as_str().unwrap());
+    let current = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, current) = request(&app, Method::GET, &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            if current["operation"]["status"] != "running" {
+                break current;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the create operation should finish");
+    assert!(calls.lock().await.is_empty());
     assert_eq!(current["state"], "unknown");
     assert_eq!(current["operation"]["status"], "failed");
 }

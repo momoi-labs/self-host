@@ -1137,6 +1137,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_reads_back_what_the_operator_configured() {
+        if crate::tests::ran_in_child_process() {
+            return;
+        }
         let dir = TempDir::new("roundtrip");
 
         let store = FileStateStore::open(dir.path()).unwrap();

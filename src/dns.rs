@@ -416,6 +416,22 @@ impl ZoneHandler for CountingForward {
     }
 }
 
+async fn bind_sockets(address: SocketAddr) -> anyhow::Result<(UdpSocket, TcpListener)> {
+    let mut retries = if address.port() == 0 { 8 } else { 0 };
+    loop {
+        let udp = UdpSocket::bind(address)
+            .await
+            .context("bind DNS UDP listener")?;
+        match TcpListener::bind(udp.local_addr()?).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(error) if retries > 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
+                retries -= 1;
+            }
+            Err(error) => return Err(error).context("bind DNS TCP listener"),
+        }
+    }
+}
+
 async fn bind(
     config: &Config,
     addresses: &[Ipv4Addr],
@@ -429,12 +445,7 @@ async fn bind(
         zone: zone.clone(),
     };
     // Bind both transports before spawning either listener.
-    let udp = UdpSocket::bind(address)
-        .await
-        .context("bind DNS UDP listener")?;
-    let tcp = TcpListener::bind(udp.local_addr()?)
-        .await
-        .context("bind DNS TCP listener")?;
+    let (udp, tcp) = bind_sockets(address).await?;
     let bound = udp.local_addr()?;
     let mut server = Server::new(catalog);
     server.register_socket(udp);
@@ -939,9 +950,8 @@ mod tests {
         }
         let mut catalog = Catalog::new();
         catalog.upsert(origin.into(), vec![Arc::new(zone)]);
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = bind_sockets("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(address).await.unwrap();
         let mut server = Server::new(catalog);
         server.register_socket(udp);
         server.register_listener(tcp, Duration::from_secs(1), 16);
@@ -1116,7 +1126,7 @@ mod tests {
     #[tokio::test]
     async fn bind_conflicts_fail_without_leaving_a_partial_listener() {
         let config = Config::new("home.lan", vec![]).unwrap();
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = bind_sockets("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = udp.local_addr().unwrap();
         let error = bind(
             &config,
@@ -1134,7 +1144,6 @@ mod tests {
         );
         drop(udp);
 
-        let tcp = TcpListener::bind(address).await.unwrap();
         let error = bind(
             &config,
             &[Ipv4Addr::new(192, 0, 2, 10)],

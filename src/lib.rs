@@ -3707,6 +3707,20 @@ mod tests {
     use store::FakeStateStore;
     use tower::ServiceExt;
 
+    pub(super) fn ran_in_child_process() -> bool {
+        const CHILD: &str = "SELF_HOST_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test failed: {status}");
+        true
+    }
+
     async fn send(app: &Router, uri: &str, api_key: Option<&str>) -> Response {
         let mut req = Request::builder().uri(uri);
         if let Some(key) = api_key {
@@ -3940,6 +3954,9 @@ mod tests {
 
     #[tokio::test]
     async fn certificate_status_requires_operator_authentication() {
+        if ran_in_child_process() {
+            return;
+        }
         let (router, _) = setup_initialized_app("test-key", "home.lan").await;
         assert_eq!(
             send(&router, "/certificates", None).await.status(),
