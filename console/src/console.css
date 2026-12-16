@@ -712,7 +712,7 @@ button.group-line:hover .group-name > .mono { text-decoration: underline; }
 }
 .setting-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--spacing-xs); }
 .setting-card > .card-body { min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.setting-card > .card-body:has(> .form), .setting-card > .card-body:has(> .empty-frame:only-child) { padding: 0; }
+.setting-card > .card-body:has(> .form), .setting-card > .card-body:has(> .empty-frame:only-child) { --form-actions-bleed: 0px; padding: 0; }
 :where([data-corner-style="pixel"]) .setting-card > .card-body:has(> :is(.form, .table-wrap[data-frame="none"], .empty-frame):last-child) {
   clip-path: var(--appearance-footer-clip, var(--pixel-footer-clip, none));
 }
