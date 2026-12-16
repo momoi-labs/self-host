@@ -103,6 +103,10 @@ jobs:
             echo "This tag predates parallel artifact packaging. Re-run its original release run instead."
             exit 1
           fi
+          if [[ "$RUNNER_OS" == macOS ]] && ! grep -qF 'exec arch -x86_64' scripts/release-s6.sh; then
+            echo "This tag predates Intel builds on Apple Silicon. Re-run its original release run instead."
+            exit 1
+          fi
           node scripts/release-version.mjs check "${VERSION#v}"
 
       - run: npm ci && npm run build
