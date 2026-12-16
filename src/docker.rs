@@ -155,6 +155,8 @@ pub struct ApplicationContainer {
 /// What Docker says about one container, as far as the console needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerState {
+    pub id: String,
+    pub started_at: String,
     /// Docker's own word: `running`, `exited`, `restarting`, `created`, …
     pub status: String,
     pub exit_code: i64,
@@ -1131,26 +1133,19 @@ impl DockerRuntime for CliDocker {
     }
 
     async fn container_state(&self, name: &str) -> Result<Option<ContainerState>, DockerError> {
+        let args = [
+            "inspect",
+            "-f",
+            "{{.ID}} {{.State.StartedAt}} {{.State.Status}} {{.State.ExitCode}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            name,
+        ];
         let output = tokio::process::Command::new("docker")
-            .args([
-                "inspect",
-                "-f",
-                "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
-                name,
-            ])
+            .args(args)
             .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| DockerError::spawn(format!("failed to inspect container '{name}'"), e))?;
-        crate::command_log::record(
-            &[
-                "inspect",
-                "-f",
-                "{{.State.Status}} {{.State.ExitCode}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{end}}",
-                name,
-            ],
-            &output,
-        );
+        crate::command_log::record(&args, &output);
 
         // No such container is an answer, not an error.
         if !output.status.success() {
@@ -1159,10 +1154,14 @@ impl DockerRuntime for CliDocker {
 
         let text = String::from_utf8_lossy(&output.stdout);
         let mut parts = text.split_whitespace();
+        let id = parts.next().unwrap_or_default().to_owned();
+        let started_at = parts.next().unwrap_or_default().to_owned();
         let status = parts.next().unwrap_or("unknown").to_string();
         let exit_code = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let restarts = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
         Ok(Some(ContainerState {
+            id,
+            started_at,
             status,
             exit_code,
             restarts,
@@ -1304,6 +1303,7 @@ impl DockerRuntime for CliDocker {
     }
 
     async fn compose_recreate(&self, project: &ComposeProject) -> Result<(), DockerError> {
+        write_project(project)?;
         compose(
             project,
             &["up", "-d", "--force-recreate", "--remove-orphans"],
@@ -2046,12 +2046,14 @@ pub type RecordedNetworkSync = (String, Vec<String>);
 
 #[derive(Default)]
 pub struct FakeImageLookupPause {
+    paused: std::sync::atomic::AtomicBool,
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
 
 #[derive(Clone, Default)]
 pub struct FakeDocker {
+    pub instances: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
     pub apps: std::sync::Arc<std::sync::Mutex<Vec<ApplicationContainer>>>,
     pub pulled: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub built: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
@@ -2078,6 +2080,8 @@ pub struct FakeDocker {
     /// The id each image has on the Host, by reference.
     pub images: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     pub image_lookup_pause: Option<std::sync::Arc<FakeImageLookupPause>>,
+    pub compose_up_pause: Option<std::sync::Arc<FakeImageLookupPause>>,
+    pub compose_restart_pause: Option<std::sync::Arc<FakeImageLookupPause>>,
     /// The id a pull would fetch, by reference: what the registry has now.
     pub registry: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Compose projects recreated, by name.
@@ -2098,6 +2102,7 @@ pub struct FakeDocker {
 impl FakeDocker {
     pub fn new() -> Self {
         FakeDocker {
+            instances: Default::default(),
             apps: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             pulled: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             built: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -2112,6 +2117,8 @@ impl FakeDocker {
             terminals: Default::default(),
             images: Default::default(),
             image_lookup_pause: None,
+            compose_up_pause: None,
+            compose_restart_pause: None,
             registry: Default::default(),
             recreated: Default::default(),
             network_syncs: Default::default(),
@@ -2168,6 +2175,13 @@ impl FakeDocker {
             pull_failure: Some(message.to_string()),
             ..FakeDocker::new()
         }
+    }
+
+    fn record_build(&self, path: &str, tag: &str) {
+        self.built
+            .lock()
+            .unwrap()
+            .push((path.to_string(), tag.to_string()));
     }
 
     pub fn deployed_apps(&self) -> Vec<String> {
@@ -2256,6 +2270,7 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn application_containers(&self, id: &str) -> Result<Vec<String>, DockerError> {
+        self.ping().await?;
         let mut names: Vec<String> = self
             .apps
             .lock()
@@ -2324,17 +2339,23 @@ impl DockerRuntime for FakeDocker {
             ));
         }
         self.pulled.lock().unwrap().push(image.to_string());
-        if let Some(id) = self.registry.lock().unwrap().get(image) {
-            self.images
-                .lock()
-                .unwrap()
-                .insert(image.to_string(), id.clone());
-        }
+        let id = self
+            .registry
+            .lock()
+            .unwrap()
+            .get(image)
+            .cloned()
+            .unwrap_or_else(|| fake_source_id(image));
+        self.images.lock().unwrap().insert(image.to_string(), id);
         Ok(())
     }
 
     async fn image_id(&self, image: &str) -> Result<Option<String>, DockerError> {
-        if let Some(pause) = &self.image_lookup_pause {
+        if let Some(pause) = &self.image_lookup_pause
+            && !pause
+                .paused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             pause.entered.notify_one();
             pause.release.notified().await;
         }
@@ -2342,14 +2363,26 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn build_image(&self, path: &str, tag: &str) -> Result<(), DockerError> {
-        self.built
-            .lock()
-            .unwrap()
-            .push((path.to_string(), tag.to_string()));
+        self.record_build(path, tag);
+        let id = fake_source_id(tag);
+        let mut images = self.images.lock().unwrap();
+        images.insert(tag.to_string(), id.clone());
+        images.insert(id.clone(), id);
+        Ok(())
+    }
+
+    async fn build_image_with_logs(
+        &self,
+        path: &str,
+        tag: &str,
+        _logs: mpsc::Sender<String>,
+    ) -> Result<(), DockerError> {
+        self.record_build(path, tag);
         Ok(())
     }
 
     async fn run_application(&self, config: ApplicationContainer) -> Result<(), DockerError> {
+        self.remove_container(&config.name).await?;
         if let Some(message) = &self.run_failure {
             return Err(DockerError::Unavailable(message.clone()));
         }
@@ -2364,6 +2397,12 @@ impl DockerRuntime for FakeDocker {
                 "Application containers may only publish on loopback, not '{port}'"
             )));
         }
+        *self
+            .instances
+            .lock()
+            .unwrap()
+            .entry(config.name.clone())
+            .or_default() += 1;
         self.apps.lock().unwrap().push(config);
         Ok(())
     }
@@ -2385,8 +2424,18 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn container_state(&self, name: &str) -> Result<Option<ContainerState>, DockerError> {
+        let instance = self
+            .instances
+            .lock()
+            .unwrap()
+            .get(name)
+            .copied()
+            .unwrap_or_default();
+        let id = format!("{name}-{instance}");
         if self.restarting.lock().unwrap().contains(name) {
             return Ok(Some(ContainerState {
+                id,
+                started_at: instance.to_string(),
                 status: "restarting".into(),
                 exit_code: 1,
                 restarts: 3,
@@ -2398,6 +2447,8 @@ impl DockerRuntime for FakeDocker {
         }
         if let Some(code) = self.exited.lock().unwrap().get(name) {
             return Ok(Some(ContainerState {
+                id,
+                started_at: instance.to_string(),
                 status: "exited".into(),
                 exit_code: *code,
                 restarts: 3,
@@ -2406,6 +2457,8 @@ impl DockerRuntime for FakeDocker {
         }
         let stopped = self.stopped.lock().unwrap().contains(name);
         Ok(Some(ContainerState {
+            id,
+            started_at: instance.to_string(),
             status: if stopped {
                 "exited".into()
             } else {
@@ -2499,6 +2552,14 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn compose_up(&self, project: &ComposeProject) -> Result<(), DockerError> {
+        if let Some(pause) = &self.compose_up_pause
+            && !pause
+                .paused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         if let Some(message) = &self.compose_failure {
             return Err(DockerError::Command(
                 "failed to bring the Application up".into(),
@@ -2506,11 +2567,27 @@ impl DockerRuntime for FakeDocker {
             ));
         }
         let mut projects = self.projects.lock().unwrap();
+        let previous = projects
+            .iter()
+            .find(|p| p.name == project.name)
+            .and_then(|p| serde_yaml::from_str::<serde_yaml::Value>(&p.yaml).ok());
+        let next = serde_yaml::from_str::<serde_yaml::Value>(&project.yaml).ok();
         projects.retain(|p| p.name != project.name);
         projects.push(project.clone());
+        let mut instances = self.instances.lock().unwrap();
         let mut stopped = self.stopped.lock().unwrap();
-        for (_, container) in &project.containers {
-            stopped.remove(container);
+        for (service, name) in &project.containers {
+            let unchanged = !stopped.contains(name)
+                && matches!(
+                    (&previous, &next),
+                    (Some(old), Some(new))
+                        if old["services"][service] == new["services"][service]
+                            && !old["services"][service].is_null()
+                );
+            if !unchanged {
+                *instances.entry(name.clone()).or_default() += 1;
+            }
+            stopped.remove(name);
         }
         Ok(())
     }
@@ -2536,11 +2613,34 @@ impl DockerRuntime for FakeDocker {
     }
 
     async fn compose_restart(&self, project: &ComposeProject) -> Result<(), DockerError> {
+        if let Some(pause) = &self.compose_restart_pause
+            && !pause
+                .paused
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
         self.compose_start(project).await
     }
 
     async fn compose_recreate(&self, project: &ComposeProject) -> Result<(), DockerError> {
         self.recreated.lock().unwrap().push(project.name.clone());
+        if let Some(message) = &self.compose_failure {
+            return Err(DockerError::Command(
+                "failed to recreate the Application".into(),
+                Box::new(DockerRefusal::parse(message).expect("a compose failure says something")),
+            ));
+        }
+        {
+            let mut projects = self.projects.lock().unwrap();
+            projects.retain(|p| p.name != project.name);
+            projects.push(project.clone());
+            let mut instances = self.instances.lock().unwrap();
+            for (_, name) in &project.containers {
+                *instances.entry(name.clone()).or_default() += 1;
+            }
+        }
         self.compose_start(project).await
     }
 
@@ -3179,5 +3279,24 @@ mod tests {
         // Not JSON, or JSON without a name: nothing to read.
         assert!(parse_stats_line("not json").is_none());
         assert!(parse_stats_line(r#"{"CPUPerc":"1%"}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn case_h_compose_recreate_writes_updated_project_file() {
+        let dir = std::env::temp_dir().join(format!("sf-recreate-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("compose.yml");
+        std::fs::write(&file, "old: [\n").unwrap();
+        let project = ComposeProject {
+            name: "sf-app-test".into(),
+            dir: dir.clone(),
+            yaml: "new: [\n".into(),
+            containers: Vec::new(),
+            bind_mounts: Vec::new(),
+        };
+        let _ = CliDocker.compose_recreate(&project).await;
+        let written = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(written, "new: [\n");
     }
 }

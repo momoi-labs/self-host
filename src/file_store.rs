@@ -41,7 +41,7 @@ const APPLICATIONS_DIR: &str = "applications";
 /// What the Platform wrote before SQLite. Its presence stops the daemon; a
 /// script imports it (ADR-0027).
 const LEGACY_PLATFORM_FILE: &str = "platform.json";
-const APPLICATION_KIND: &str = "application";
+pub(crate) const APPLICATION_KIND: &str = "application";
 
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
@@ -241,8 +241,7 @@ impl FileStateStore {
     }
 
     fn parse_application(&self, body: &str) -> Result<ApplicationBody, StoreError> {
-        serde_json::from_str(body)
-            .map_err(|e| StoreError::Corrupt(self.db_path(), format!("an Application row: {e}")))
+        parse_application_body(&self.db_path(), body)
     }
 
     fn write_application_body(
@@ -262,49 +261,8 @@ impl FileStateStore {
         Ok(())
     }
 
-    /// Turns a row back into the record the rest of the Platform reads,
-    /// reading the Compose definition from the file the row names.
     fn record_from(&self, body: ApplicationBody) -> Result<ApplicationRecord, StoreError> {
-        let compose = match &body.compose_file {
-            Some(name) => {
-                let path = self.app_dir(&body.id).join(name);
-                Some(std::fs::read_to_string(&path).map_err(|e| {
-                    StoreError::Corrupt(
-                        self.db_path(),
-                        format!(
-                            "Application {} names a Compose definition {} that is unreadable: {e}",
-                            body.id,
-                            path.display()
-                        ),
-                    )
-                })?)
-            }
-            None => None,
-        };
-        Ok(ApplicationRecord {
-            id: body.id,
-            name: body.name,
-            hostname: body.hostname,
-            aliases: body.aliases,
-            image: body.image,
-            status: body.status,
-            source: body.source,
-            git: body.git,
-            git_build: body.git_build,
-            last_error: body.last_error,
-            compose,
-            web_service: body.web_service,
-            web_port: body.web_port,
-            web_target_port: body.web_target_port,
-            development: body.development,
-            runtime: body.runtime,
-            publication: body.publication,
-            variable_delivery: body.variable_delivery,
-            route_rules: body.route_rules,
-            redirects: body.redirects,
-            rewrite_host: body.rewrite_host,
-            network_policy: body.network_policy,
-        })
+        record_from_body(&self.inner.root, &self.db_path(), body)
     }
 
     /// Writes the Compose definition the record carries, if any, before the
@@ -322,6 +280,77 @@ impl FileStateStore {
         }
         Ok(Some(name))
     }
+}
+
+fn parse_application_body(db_path: &Path, body: &str) -> Result<ApplicationBody, StoreError> {
+    serde_json::from_str(body)
+        .map_err(|e| StoreError::Corrupt(db_path.to_path_buf(), format!("an Application row: {e}")))
+}
+
+fn record_from_body(
+    root: &Path,
+    db_path: &Path,
+    body: ApplicationBody,
+) -> Result<ApplicationRecord, StoreError> {
+    let compose = match &body.compose_file {
+        Some(name) => {
+            let path = root.join(APPLICATIONS_DIR).join(&body.id).join(name);
+            Some(std::fs::read_to_string(&path).map_err(|e| {
+                StoreError::Corrupt(
+                    db_path.to_path_buf(),
+                    format!(
+                        "Application {} names a Compose definition {} that is unreadable: {e}",
+                        body.id,
+                        path.display()
+                    ),
+                )
+            })?)
+        }
+        None => None,
+    };
+    Ok(ApplicationRecord {
+        id: body.id,
+        name: body.name,
+        hostname: body.hostname,
+        aliases: body.aliases,
+        image: body.image,
+        status: body.status,
+        source: body.source,
+        git: body.git,
+        git_build: body.git_build,
+        last_error: body.last_error,
+        compose,
+        web_service: body.web_service,
+        web_port: body.web_port,
+        web_target_port: body.web_target_port,
+        development: body.development,
+        runtime: body.runtime,
+        publication: body.publication,
+        variable_delivery: body.variable_delivery,
+        route_rules: body.route_rules,
+        redirects: body.redirects,
+        rewrite_host: body.rewrite_host,
+        network_policy: body.network_policy,
+    })
+}
+
+pub(crate) fn serving_record_from_row(
+    db_path: &Path,
+    raw: &str,
+) -> Result<Option<ApplicationRecord>, StoreError> {
+    let body = parse_application_body(db_path, raw)?;
+    if body.runtime != Runtime::Container
+        || body.source == crate::apps::SOURCE_NATIVE
+        || body.source == crate::apps::SOURCE_EXTERNAL
+        || (body.status != crate::apps::STATUS_RUNNING
+            && body.status != crate::apps::STATUS_STOPPED)
+        || body.last_error.is_some()
+    {
+        return Ok(None);
+    }
+    let root = db_path.parent().unwrap_or(Path::new("."));
+    let record = record_from_body(root, db_path, body)?;
+    Ok(Some(record))
 }
 
 fn body_from(app: &ApplicationRecord, compose_file: Option<String>) -> ApplicationBody {

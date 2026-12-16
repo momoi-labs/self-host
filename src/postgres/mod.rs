@@ -34,7 +34,8 @@ use crate::{
 pub const MAJORS: [u16; 4] = [16, 17, 18, 19];
 const ADMIN: &str = "sf_admin";
 const PASSWORD: &str = "SF_POSTGRES_PASSWORD";
-pub(crate) static DATABASES: Collection<Database> = Collection::new("managed-postgres");
+pub(crate) const DATABASE_KIND: &str = "managed-postgres";
+pub(crate) static DATABASES: Collection<Database> = Collection::new(DATABASE_KIND);
 pub(crate) static CONNECTIONS: Collection<Connection> = Collection::new("postgres-connection");
 pub(crate) static CONNECTION_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static IMPORTS: Collection<Import> = Collection::new("postgres-import");

@@ -115,7 +115,21 @@ Application stays stopped. It does not reverse database migrations, restore
 files or restore database contents. Older code must be compatible with the
 current data.
 
-Container replacement can interrupt requests. A failed candidate is left
-visible for the Operator to recover explicitly; the Platform does not promise
-automatic rollback or zero downtime. Accept this availability policy during
-the release rehearsal before a live migration.
+If a deploy fails while the same containers are still running, the Platform
+keeps the previous version online, even after a Platform restart. The Task
+and deployment history show the failure. The Application stays `running`
+with the reason in `last_error`. A saved Hostname change takes effect, but
+the Host port still reaches the previous Web Target.
+
+Fix the configuration and save it, or select Retry to deploy it again.
+After a failed Git checkout or build, Retry rebuilds the saved release, so
+submit the update again to try the new source.
+You can save Variables one at a time before selecting Retry. The running
+containers keep their existing values until the next deploy.
+
+Container replacement can interrupt requests. If any container stopped or
+was replaced, or Docker cannot confirm what is running, the Platform marks
+the Application `failed` and withdraws its route. A failed first deploy or
+retry cannot bring back a withdrawn route. Recovery after replacement is
+manual. Check this behavior during the release rehearsal before a live
+migration.

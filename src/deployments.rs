@@ -3,6 +3,8 @@
 
 pub mod readiness;
 #[cfg(test)]
+mod serving_tests;
+#[cfg(test)]
 mod tests;
 pub(crate) mod triggers;
 
@@ -330,6 +332,7 @@ pub(crate) async fn recover(store: &impl StateStore) -> Result<(), StoreError> {
             store
                 .set_application_outcome(&app.id, apps::STATUS_FAILED, Some(report))
                 .await?;
+            apps::set_serving_status(store, &app.id, apps::STATUS_FAILED).await?;
         }
     }
     Ok(())

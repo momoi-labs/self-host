@@ -295,6 +295,15 @@ impl RouteTable {
         Self::default()
     }
 
+    pub(crate) fn is_published(&self, id: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap()
+            .rules
+            .values()
+            .any(|route| route.owner == id)
+    }
+
     /// Compatibility lookup for an Application's root route.
     pub fn target_for(&self, host: &str) -> Option<Option<SocketAddr>> {
         self.route_for(host, "/")

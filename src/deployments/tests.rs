@@ -20,7 +20,7 @@ fn router(store: FakeStateStore, docker: FakeDocker) -> (Router, AppState<FakeSt
         None,
     )
 }
-async fn setup() -> (Router, AppState<FakeStateStore>, FakeDocker) {
+pub(super) async fn setup() -> (Router, AppState<FakeStateStore>, FakeDocker) {
     let store = FakeStateStore::new();
     store
         .store_state("dns_suffix", "example.invalid")
@@ -64,10 +64,15 @@ async fn request(
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
-async fn call(api: &Router, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn call(
+    api: &Router,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
     request(api, method, path, Some("fixture-operator"), body).await
 }
-async fn finished(store: &impl StateStore, id: &str) -> audit::Event {
+pub(super) async fn finished(store: &impl StateStore, id: &str) -> audit::Event {
     for _ in 0..300 {
         if let Some(event) = store.get_audit_event(id).await.unwrap() {
             let event: audit::Event = serde_json::from_str(&event).unwrap();
@@ -368,6 +373,1129 @@ async fn git_record(api: &Router, state: &AppState<FakeStateStore>) -> String {
     );
     state.store.insert_application(&record).await.unwrap();
     id
+}
+
+const STARTED_SERVICES: &str = "  web:\n    image: web\n    environment:\n      TOKEN: ${TOKEN:?required}\n  db: {image: db}\n";
+
+async fn started_project() -> (AppState<FakeStateStore>, FakeDocker, String) {
+    let (_, state, mut docker) = setup().await;
+    let store = &state.store;
+    let routes = state.routes.as_ref();
+    let pending = apps::prepare_deploy_from_compose(
+        store,
+        "blog",
+        &format!("services:\n{STARTED_SERVICES}"),
+        Some("web"),
+        Some(80),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let id = pending.record.id.clone();
+    apps::finish_deploy(store, &docker, routes, pending)
+        .await
+        .unwrap_err();
+    apps::change_env(store, &docker, &id, "TOKEN", Some("set"))
+        .await
+        .unwrap();
+    apps::start_application(store, &docker, routes, &id)
+        .await
+        .unwrap();
+    assert!(routes.is_published(&id));
+    let entries = history(store, &id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].status, "failed");
+    docker.pull_failure = Some("manifest unknown".into());
+    (state, docker, id)
+}
+
+pub(super) async fn fail_pull(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    id: &str,
+    update: apps::ApplicationUpdate,
+) {
+    let update = apps::ApplicationUpdate {
+        pull: true,
+        ..update
+    };
+    let error = apps::update_application(&state.store, docker, state.routes.as_ref(), id, update)
+        .await
+        .unwrap_err();
+    assert!(
+        ErrorReport::new(&error)
+            .to_string()
+            .contains("manifest unknown"),
+        "{error}"
+    );
+}
+
+fn add_missing_service() -> apps::ApplicationUpdate {
+    apps::ApplicationUpdate {
+        compose: Some(format!(
+            "services:\n  extra: {{image: missing}}\n{STARTED_SERVICES}"
+        )),
+        ..Default::default()
+    }
+}
+
+async fn assert_started_project(state: &AppState<FakeStateStore>, id: &str) {
+    let saved = apps::get_application(&state.store, id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    assert!(state.routes.is_published(id));
+    let live = crate::observed(state, saved).await;
+    assert_eq!(live.status, apps::STATUS_RUNNING);
+    assert_eq!(live.services.len(), 2);
+    assert!(
+        history(&state.store, id)
+            .await
+            .unwrap()
+            .into_iter()
+            .all(|d| d.status == "failed" && !Summary::from(d).recoverable)
+    );
+}
+
+#[tokio::test]
+async fn start_without_history_keeps_the_project_when_an_extra_image_is_missing() {
+    let (state, docker, id) = started_project().await;
+    fail_pull(&state, &docker, &id, add_missing_service()).await;
+    assert_started_project(&state, &id).await;
+}
+
+#[tokio::test]
+async fn start_without_history_rejects_a_surviving_sidecar_when_web_exited() {
+    let (state, docker, id) = started_project().await;
+    docker.exit_container(&format!("sf-app-{id}-web"), 1);
+    let update = apps::ApplicationUpdate {
+        compose: Some("services:\n  db: {image: missing}\n".into()),
+        web_service: Some("db".into()),
+        ..Default::default()
+    };
+    fail_pull(&state, &docker, &id, update).await;
+    assert_failed_unrouted(&state, &id).await;
+}
+
+#[tokio::test]
+async fn start_without_history_keeps_the_image_on_a_missing_tag() {
+    let (_, state, mut docker) = setup().await;
+    let store = &state.store;
+    let pending =
+        apps::prepare_deploy_from_image(store, "blog", "blog:v1", None, Default::default())
+            .await
+            .unwrap();
+    let id = pending.record.id;
+    apps::start_application(store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    assert!(history(store, &id).await.unwrap().is_empty());
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(&state, &docker, &id, image_update("blog:missing")).await;
+    let saved = apps::get_application(store, &id).await.unwrap();
+    assert!(state.routes.is_published(&id));
+    assert!(saved.last_error.is_some());
+    assert_eq!(
+        crate::observed(&state, saved).await.status,
+        apps::STATUS_RUNNING
+    );
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v1");
+}
+
+#[tokio::test]
+async fn start_without_history_survives_a_failed_retry_and_reconcile() {
+    let (state, docker, id) = started_project().await;
+    fail_pull(&state, &docker, &id, add_missing_service()).await;
+    fail_pull(&state, &docker, &id, Default::default()).await;
+    assert_started_project(&state, &id).await;
+    let rebooted = reconcile_rebooted(state, &docker).await;
+    assert_started_project(&rebooted, &id).await;
+}
+
+#[tokio::test]
+async fn an_unknown_serving_definition_cannot_confirm_the_saved_candidate() {
+    let (state, docker, id) = started_project().await;
+    apps::clear_serving(&state.store, &id).await.unwrap();
+    let saved = state
+        .store
+        .set_application_outcome(
+            &id,
+            apps::STATUS_RUNNING,
+            Some(ErrorReport::plain("previous pull failed")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::observed(&state, saved).await.status,
+        apps::STATUS_FAILED
+    );
+    fail_pull(&state, &docker, &id, Default::default()).await;
+    assert!(!state.routes.is_published(&id));
+}
+
+pub(super) fn image_update(image: &str) -> apps::ApplicationUpdate {
+    apps::ApplicationUpdate {
+        image: Some(image.into()),
+        ..Default::default()
+    }
+}
+
+async fn deploy_image_app(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    name: &str,
+    image: &str,
+    web_port: Option<u16>,
+) -> String {
+    let pending =
+        apps::prepare_deploy_from_image(&state.store, name, image, web_port, Default::default())
+            .await
+            .unwrap();
+    apps::finish_deploy(&state.store, docker, state.routes.as_ref(), pending)
+        .await
+        .unwrap()
+        .id
+}
+
+pub(super) async fn assert_failed_unrouted(state: &AppState<FakeStateStore>, id: &str) {
+    let saved = apps::get_application(&state.store, id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_FAILED);
+    assert!(!state.routes.is_published(id));
+    assert_eq!(
+        crate::observed(state, saved).await.status,
+        apps::STATUS_FAILED
+    );
+}
+
+async fn stop_edit_start(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    id: &str,
+    update: apps::ApplicationUpdate,
+) {
+    apps::stop_application(&state.store, docker, state.routes.as_ref(), id)
+        .await
+        .unwrap();
+    apps::update_application(&state.store, docker, state.routes.as_ref(), id, update)
+        .await
+        .unwrap();
+    apps::start_application(&state.store, docker, state.routes.as_ref(), id)
+        .await
+        .unwrap();
+}
+
+async fn reconcile_rebooted(
+    state: AppState<FakeStateStore>,
+    docker: &FakeDocker,
+) -> AppState<FakeStateStore> {
+    let (_, rebooted) = router(state.store, docker.clone());
+    apps::reconcile(&rebooted.store, docker, rebooted.routes.as_ref())
+        .await
+        .unwrap();
+    rebooted
+}
+
+async fn update_ok(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    id: &str,
+    update: apps::ApplicationUpdate,
+) -> apps::ApplicationRecord {
+    apps::update_application(&state.store, docker, state.routes.as_ref(), id, update)
+        .await
+        .unwrap()
+}
+
+async fn task_status(state: &AppState<FakeStateStore>, response: &Value) -> String {
+    finished(&state.store, response["task_id"].as_str().unwrap())
+        .await
+        .status
+}
+
+const BLOG_WORKER: &str = "services:\n  web: {image: web:v1}\n  worker: {image: worker:v1}\n";
+const BLOG_JOBS: &str = "services:\n  web: {image: web:v1}\n  jobs: {image: jobs:v1}\n";
+const BLOG_DB: &str = "services:\n  web: {image: web:v1}\n  db: {image: db:v1}\n";
+
+pub(super) async fn deploy_blog(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    compose: &str,
+) -> String {
+    deploy_compose_app(state, docker, "blog", compose, "web").await
+}
+
+async fn deploy_compose_app(
+    state: &AppState<FakeStateStore>,
+    docker: &FakeDocker,
+    name: &str,
+    compose: &str,
+    web_service: &str,
+) -> String {
+    let pending = apps::prepare_deploy_from_compose(
+        &state.store,
+        name,
+        compose,
+        Some(web_service),
+        Some(80),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let app = apps::finish_deploy(&state.store, docker, state.routes.as_ref(), pending)
+        .await
+        .unwrap();
+    app.id
+}
+
+fn compose_update(compose: &str) -> apps::ApplicationUpdate {
+    apps::ApplicationUpdate {
+        compose: Some(compose.into()),
+        ..Default::default()
+    }
+}
+
+pub(super) async fn assert_running_services(
+    state: &AppState<FakeStateStore>,
+    id: &str,
+    expected: &[&str],
+) {
+    let saved = apps::get_application(&state.store, id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    assert!(state.routes.is_published(id));
+    let live = crate::observed(state, saved).await;
+    assert_eq!(live.status, apps::STATUS_RUNNING);
+    let mut actual: Vec<&str> = live.services.iter().map(|s| s.service.as_str()).collect();
+    actual.sort_unstable();
+    let mut want = expected.to_vec();
+    want.sort_unstable();
+    assert_eq!(actual, want);
+    assert!(live.services.iter().all(|s| s.state == "running"));
+}
+
+#[tokio::test]
+async fn case_a_started_compose_after_stop_and_edit_survives_failed_pull() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    stop_edit_start(&state, &docker, &id, compose_update(BLOG_JOBS)).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  jobs: {image: jobs:v1}\n"),
+    )
+    .await;
+    assert_running_services(&state, &id, &["web", "jobs"]).await;
+    let entries = history(&state.store, &id).await.unwrap();
+    assert_eq!(
+        entries.iter().filter(|d| d.status == "completed").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn case_b_started_compose_with_exited_new_web_target_fails_on_pull_error() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_compose_app(
+        &state,
+        &docker,
+        "shop",
+        "services:\n  web: {image: web:v1}\n  db: {image: db:v1}\n",
+        "web",
+    )
+    .await;
+    stop_edit_start(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            compose: Some(
+                "services:\n  front: {image: front:v1}\n  web: {image: web:v1}\n  db: {image: db:v1}\n"
+                    .into(),
+            ),
+            web_service: Some("front".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    docker.exit_container(&format!("sf-app-{id}-front"), 1);
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            compose: Some(
+                "services:\n  front: {image: front:missing}\n  web: {image: web:v1}\n  db: {image: db:v1}\n"
+                    .into(),
+            ),
+            web_service: Some("front".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_failed_unrouted(&state, &id).await;
+}
+
+#[tokio::test]
+async fn case_c_started_compose_after_failed_replacement_survives_failed_pull() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    docker.exit_container(&format!("sf-app-{id}-jobs"), 1);
+    apps::update_application(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        compose_update(BLOG_JOBS),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        apps::get_application(&state.store, &id)
+            .await
+            .unwrap()
+            .status,
+        apps::STATUS_FAILED
+    );
+    docker.exited.lock().unwrap().clear();
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  jobs: {image: jobs:v1}\n"),
+    )
+    .await;
+    assert_running_services(&state, &id, &["web", "jobs"]).await;
+}
+
+#[tokio::test]
+async fn case_d_edit_during_start_of_failed_app_judges_against_started_definition() {
+    let (_, state, docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    docker.exit_container(&format!("sf-app-{id}-jobs"), 1);
+    apps::update_application(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        compose_update(BLOG_JOBS),
+    )
+    .await
+    .unwrap_err();
+    docker.exited.lock().unwrap().clear();
+    let pause = Arc::new(crate::docker::FakeImageLookupPause::default());
+    let paused_docker = FakeDocker {
+        compose_up_pause: Some(pause.clone()),
+        pull_failure: Some("manifest unknown".into()),
+        ..docker.clone()
+    };
+    let (api, state) = router(state.store, paused_docker);
+    let path = format!("/apps/id/{id}");
+    let (status, started) = call(&api, "POST", &format!("{path}/start"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(1), pause.entered.notified())
+        .await
+        .unwrap();
+    let (status, edited) = call(
+        &api,
+        "PUT",
+        &path,
+        json!({
+            "compose": "services:\n  web: {image: web:missing}\n  extra: {image: extra:missing}\n",
+            "pull": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    pause.release.notify_one();
+    assert_eq!(task_status(&state, &started).await, "completed");
+    assert_eq!(task_status(&state, &edited).await, "failed");
+    assert_running_services(&state, &id, &["web", "jobs"]).await;
+}
+
+#[tokio::test]
+async fn case_e_managed_postgres_running_with_error_and_no_history_reports_running() {
+    let (_, state, mut docker) = setup().await;
+    let compose = crate::postgres::template(17).unwrap();
+    let pending = apps::prepare_deploy_from_compose(
+        &state.store,
+        "pgmain",
+        &compose,
+        None,
+        None,
+        apps::DeployOptions {
+            publication: Some(crate::store::Publication::Unpublished),
+            variable_delivery: Some(crate::store::VariableDelivery::Referenced),
+            network_policy: Some(crate::store::NetworkPolicy::private()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let id = pending.record.id.clone();
+    state
+        .store
+        .set_env(&id, "SF_POSTGRES_PASSWORD", "secret")
+        .await
+        .unwrap();
+    crate::postgres::DATABASES
+        .upsert(
+            &state.store,
+            &crate::postgres::Database {
+                application_id: id.clone(),
+                major: 17,
+                volume: format!("{}_data", apps::project_name_for(&id)),
+                native_port: None,
+                custom_image: None,
+            },
+        )
+        .await
+        .unwrap();
+    let project = apps::project_for(&state.store, &pending.record)
+        .await
+        .unwrap();
+    docker.compose_up(&project).await.unwrap();
+    state
+        .store
+        .set_application_outcome(&id, apps::STATUS_RUNNING, None)
+        .await
+        .unwrap();
+    docker.pull_failure = Some("registry unavailable".into());
+    let (_, state) = router(state.store, docker);
+    assert!(history(&state.store, &id).await.unwrap().is_empty());
+    let err = crate::postgres::operate(&state, &id, "start", false)
+        .await
+        .unwrap_err();
+    assert!(!err.error.is_empty());
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    let live = crate::observed(&state, saved).await;
+    assert_eq!(live.status, apps::STATUS_RUNNING);
+    assert!(live.last_error.is_some());
+    assert_eq!(live.services.len(), 1);
+    assert_eq!(live.services[0].service, "database");
+    assert_eq!(live.services[0].state, "running");
+    assert!(
+        state
+            .store
+            .get_record(apps::SERVING_KIND, &id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn case_f_started_compose_survives_second_failed_deploy_and_reconcile() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    stop_edit_start(&state, &docker, &id, compose_update(BLOG_JOBS)).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  jobs: {image: jobs:v1}\n"),
+    )
+    .await;
+    fail_pull(&state, &docker, &id, Default::default()).await;
+    assert_running_services(&state, &id, &["web", "jobs"]).await;
+    let rebooted = reconcile_rebooted(state, &docker).await;
+    assert_running_services(&rebooted, &id, &["web", "jobs"]).await;
+}
+
+#[tokio::test]
+async fn later_completed_deploy_replaces_started_serving_definition() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    stop_edit_start(&state, &docker, &id, compose_update(BLOG_JOBS)).await;
+    update_ok(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:v2}\n  api: {image: api:v2}\n"),
+    )
+    .await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  api: {image: api:v2}\n"),
+    )
+    .await;
+    assert_running_services(&state, &id, &["web", "api"]).await;
+}
+
+#[tokio::test]
+async fn recover_replaces_started_serving_definition() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    let first_deployment = history(&state.store, &id).await.unwrap()[0].id.clone();
+    for image in history(&state.store, &id).await.unwrap()[0].images.values() {
+        docker
+            .images
+            .lock()
+            .unwrap()
+            .insert(image.clone(), image.clone());
+    }
+    stop_edit_start(&state, &docker, &id, compose_update(BLOG_JOBS)).await;
+    restore(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        &first_deployment,
+    )
+    .await
+    .unwrap();
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  worker: {image: worker:v1}\n"),
+    )
+    .await;
+    assert_running_services(&state, &id, &["web", "worker"]).await;
+}
+
+#[tokio::test]
+async fn restart_with_pull_refreshes_serving_definition() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_image_app(&state, &docker, "blog", "blog:v1", Some(80)).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            image: Some("blog:v2".into()),
+            web_port: Some(8080),
+            ..Default::default()
+        },
+    )
+    .await;
+    docker.pull_failure = None;
+    apps::restart_application(&state.store, &docker, state.routes.as_ref(), &id, true)
+        .await
+        .unwrap();
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            image: Some("blog:v3".into()),
+            web_port: Some(9090),
+            ..Default::default()
+        },
+    )
+    .await;
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    assert!(state.routes.is_published(&id));
+    let serving = apps::serving_definition(&state.store, &saved)
+        .await
+        .unwrap();
+    assert_eq!(serving.web_port, Some(8080));
+}
+
+#[tokio::test]
+async fn case_g_queued_env_change_does_not_apply_pending_candidate() {
+    let (_, state, docker) = setup().await;
+    let id = deploy_compose_app(
+        &state,
+        &docker,
+        "shop",
+        "services:\n  web: {image: web:v1}\n  db: {image: db:v1}\n",
+        "web",
+    )
+    .await;
+    let pause = Arc::new(crate::docker::FakeImageLookupPause::default());
+    let paused_docker = FakeDocker {
+        compose_up_pause: Some(pause.clone()),
+        pull_failure: Some("manifest unknown".into()),
+        ..docker.clone()
+    };
+    let (api, state) = router(state.store, paused_docker.clone());
+    state
+        .routes
+        .publish(&apps::get_application(&state.store, &id).await.unwrap());
+    let path = format!("/apps/id/{id}");
+    let (status, first_env) = call(
+        &api,
+        "POST",
+        &format!("{path}/env"),
+        json!({"key": "FIRST", "value": "1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(1), pause.entered.notified())
+        .await
+        .unwrap();
+    let (status, second_env) = call(
+        &api,
+        "POST",
+        &format!("{path}/env"),
+        json!({"key": "SECOND", "value": "2"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    paused_docker.exit_container(&format!("sf-app-{id}-front"), 1);
+    let (status, update) = call(
+        &api,
+        "PUT",
+        &path,
+        json!({
+            "compose": "services:\n  front: {image: front:v1}\n  web: {image: web:v1}\n  db: {image: db:v1}\n",
+            "web_service": "front",
+            "pull": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    pause.release.notify_one();
+    assert_eq!(task_status(&state, &first_env).await, "completed");
+    assert_eq!(task_status(&state, &second_env).await, "completed");
+    assert_eq!(task_status(&state, &update).await, "failed");
+    let env = state.store.get_all_env(&id).await.unwrap();
+    assert!(env.iter().any(|(k, v)| k == "SECOND" && v == "2"));
+    let front = paused_docker
+        .container_state(&format!("sf-app-{id}-front"))
+        .await
+        .unwrap();
+    assert!(front.is_none());
+    assert_running_services(&state, &id, &["web", "db"]).await;
+}
+
+#[tokio::test]
+async fn case_h_compose_restart_with_pull_applies_saved_candidate() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_WORKER).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:v2}\n  jobs: {image: jobs:v2}\n"),
+    )
+    .await;
+    docker.pull_failure = None;
+    apps::restart_application(&state.store, &docker, state.routes.as_ref(), &id, true)
+        .await
+        .unwrap();
+    let project = docker.project(&format!("sf-app-{id}")).unwrap();
+    assert!(project.containers.iter().any(|(s, _)| s == "jobs"));
+    assert!(!project.containers.iter().any(|(s, _)| s == "worker"));
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        compose_update("services:\n  web: {image: web:missing}\n  jobs: {image: jobs:v2}\n"),
+    )
+    .await;
+    assert_running_services(&state, &id, &["web", "jobs"]).await;
+}
+
+#[tokio::test]
+async fn case_i_overlapping_saves_keep_intact_workload_on_early_failure() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_DB).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    let pull_update = |tag| apps::ApplicationUpdate {
+        pull: true,
+        ..compose_update(&format!(
+            "services:\n  web: {{image: web:{tag}}}\n  db: {{image: db:v1}}\n"
+        ))
+    };
+    let first = apps::prepare_update(&state.store, &id, pull_update("missing1"))
+        .await
+        .unwrap();
+    let second = apps::prepare_update(&state.store, &id, pull_update("missing2"))
+        .await
+        .unwrap();
+    apps::finish_deploy(&state.store, &docker, state.routes.as_ref(), first)
+        .await
+        .unwrap_err();
+    let third = apps::prepare_update(&state.store, &id, pull_update("missing3"))
+        .await
+        .unwrap();
+    apps::finish_deploy(&state.store, &docker, state.routes.as_ref(), second)
+        .await
+        .unwrap_err();
+    assert_running_services(&state, &id, &["web", "db"]).await;
+    apps::finish_deploy(&state.store, &docker, state.routes.as_ref(), third)
+        .await
+        .unwrap_err();
+    assert_running_services(&state, &id, &["web", "db"]).await;
+}
+
+#[tokio::test]
+async fn case_j_start_failure_before_docker_keeps_running_workload_across_reconcile() {
+    let (_, state, docker) = setup().await;
+    let id = deploy_blog(&state, &docker, BLOG_DB).await;
+    apps::update_application(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        compose_update(
+            "services:\n  web:\n    image: web:v2\n    environment:\n      TOKEN: ${TOKEN:?required}\n  db: {image: db:v1}\n",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_running_services(&state, &id, &["web", "db"]).await;
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap_err();
+    assert_running_services(&state, &id, &["web", "db"]).await;
+    let rebooted = reconcile_rebooted(state, &docker).await;
+    assert_running_services(&rebooted, &id, &["web", "db"]).await;
+}
+
+#[tokio::test]
+async fn case_k_plain_restart_of_failed_app_fails_closed_on_overlapping_put() {
+    let (_, state, docker) = setup().await;
+    let id = deploy_compose_app(
+        &state,
+        &docker,
+        "shop",
+        "services:\n  web: {image: web:v1}\n  db: {image: db:v1}\n",
+        "web",
+    )
+    .await;
+    docker.exit_container(&format!("sf-app-{id}-front"), 1);
+    apps::update_application(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        apps::ApplicationUpdate {
+            compose: Some(
+                "services:\n  front: {image: front:v1}\n  web: {image: web:v1}\n  db: {image: db:v1}\n"
+                    .into(),
+            ),
+            web_service: Some("front".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        apps::get_application(&state.store, &id)
+            .await
+            .unwrap()
+            .status,
+        apps::STATUS_FAILED
+    );
+    let pause = Arc::new(crate::docker::FakeImageLookupPause::default());
+    let paused_docker = FakeDocker {
+        compose_restart_pause: Some(pause.clone()),
+        pull_failure: Some("manifest unknown".into()),
+        ..docker.clone()
+    };
+    let (api, state) = router(state.store, paused_docker);
+    let path = format!("/apps/id/{id}");
+    let (status, restarted) = call(
+        &api,
+        "POST",
+        &format!("{path}/restart"),
+        json!({"pull": false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(1), pause.entered.notified())
+        .await
+        .unwrap();
+    let (status, edited) = call(
+        &api,
+        "PUT",
+        &path,
+        json!({
+            "compose": "services:\n  front: {image: front:missing}\n  web: {image: web:v1}\n  db: {image: db:v1}\n",
+            "web_service": "front",
+            "pull": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    pause.release.notify_one();
+    assert_eq!(task_status(&state, &restarted).await, "completed");
+    assert_eq!(task_status(&state, &edited).await, "failed");
+    assert_failed_unrouted(&state, &id).await;
+}
+
+#[tokio::test]
+async fn case_l_start_on_running_single_image_with_failed_candidate_keeps_serving_record() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_image_app(&state, &docker, "blog", "blog:v1", Some(80)).await;
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            image: Some("blog:v2".into()),
+            web_port: Some(8080),
+            ..Default::default()
+        },
+    )
+    .await;
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v1");
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    let serving = apps::serving_definition(&state.store, &saved)
+        .await
+        .unwrap();
+    assert_eq!(serving.web_port, Some(80));
+    assert_eq!(serving.image, "blog:v1");
+    docker.pull_failure = None;
+    let retried = update_ok(&state, &docker, &id, apps::ApplicationUpdate::default()).await;
+    assert!(retried.last_error.is_none());
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v2");
+}
+
+#[tokio::test]
+async fn a_route_edit_during_a_failed_pull_keeps_the_previous_route() {
+    let (_, state, docker) = setup().await;
+    let pause = Arc::new(crate::docker::FakeImageLookupPause::default());
+    let failing = FakeDocker {
+        image_lookup_pause: Some(pause.clone()),
+        pull_failure: Some("manifest unknown".into()),
+        ..docker.clone()
+    };
+    let (api, state) = router(state.store, failing);
+    let id = deploy_image_app(&state, &docker, "blog", "blog:v1", None).await;
+    let path = format!("/apps/id/{id}");
+    let (status, update) = call(&api, "PUT", &path, json!({"image":"blog:v2","pull":true})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    tokio::time::timeout(Duration::from_secs(1), pause.entered.notified())
+        .await
+        .unwrap();
+    let (status, _) = call(
+        &api,
+        "PUT",
+        &format!("{path}/routes"),
+        json!({"aliases":["www.example.invalid"]}),
+    )
+    .await;
+    let published = state.routes.is_published(&id);
+    pause.release.notify_one();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task_status(&state, &update).await, "failed");
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert!(published && state.routes.is_published(&id));
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert_eq!(saved.aliases, ["www.example.invalid"]);
+}
+
+#[tokio::test]
+async fn a_failed_git_checkout_keeps_the_running_release_and_reports_the_failure() {
+    let (api, state, docker) = setup().await;
+    let id = git_record(&api, &state).await;
+    let mut release = apps::get_application(&state.store, &id).await.unwrap();
+    release.publication = crate::store::Publication::Web;
+    release.hostname = "blog.example.invalid".into();
+    release.web_target_port = Some(20001);
+    release.git.as_mut().unwrap().credential_id = Some("missing-saved".into());
+    let revision = "1".repeat(40);
+    release.git_build = Some(crate::source::GitBuild {
+        revision: revision.clone(),
+        images: Default::default(),
+        status: "completed".into(),
+        native_release: None,
+    });
+    state.store.insert_application(&release).await.unwrap();
+    state.routes.publish(&release);
+    docker
+        .health
+        .lock()
+        .unwrap()
+        .insert(apps::container_name_for(&id), "unhealthy".into());
+    let path = format!("/apps/id/{id}");
+    let (status, update) = call(&api, "PUT", &path, json!({
+        "git":{"repository":"https://code.example.invalid/fixture.git", "git_ref":"next", "credential_id":"missing"}
+    })).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let task = finished(&state.store, update["task_id"].as_str().unwrap()).await;
+    assert_eq!(task.status, "failed");
+    docker.health.lock().unwrap().clear();
+    assert!(state.routes.is_published(&id));
+    let row = call(&api, "GET", &path, Value::Null).await.1;
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["image"], "fixture:current");
+    assert!(row["last_error"]["error"].is_string());
+    let deployment = history(&state.store, &id).await.unwrap().remove(0);
+    assert_eq!(deployment.id, task.id);
+    assert_eq!(deployment.status, "failed");
+    let (status, retry) = call(&api, "PUT", &path, json!({"refresh_source":false})).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let task = finished(&state.store, retry["task_id"].as_str().unwrap()).await;
+    assert_eq!(task.status, "failed");
+    let retried = history(&state.store, &id).await.unwrap().remove(0);
+    assert_eq!(retried.id, task.id);
+    assert_eq!(retried.revision, Some(revision));
+    assert_eq!(retried.snapshot.git, release.git);
+}
+
+#[tokio::test]
+async fn case_n_stop_start_image_keeps_serving_on_failed_pull() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_image_app(&state, &docker, "blog", "blog:v1", Some(80)).await;
+    apps::stop_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    assert!(!state.routes.is_published(&id));
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    assert!(state.routes.is_published(&id));
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(&state, &docker, &id, image_update("blog:missing")).await;
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    assert!(state.routes.is_published(&id));
+    assert_eq!(
+        crate::observed(&state, saved).await.status,
+        apps::STATUS_RUNNING
+    );
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v1");
+}
+
+#[tokio::test]
+async fn case_n_stop_start_git_keeps_serving_on_failed_checkout() {
+    let (api, state, docker) = setup().await;
+    let id = git_record(&api, &state).await;
+    let mut release = apps::get_application(&state.store, &id).await.unwrap();
+    release.publication = crate::store::Publication::Web;
+    release.hostname = "gitstop.example.invalid".into();
+    release.web_target_port = Some(20002);
+    state.store.insert_application(&release).await.unwrap();
+    state.routes.publish(&release);
+    apps::stop_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    let path = format!("/apps/id/{id}");
+    let (status, update) = call(&api, "PUT", &path, json!({
+        "git":{"repository":"https://code.example.invalid/fixture.git", "git_ref":"next", "credential_id":"missing"}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let task = finished(&state.store, update["task_id"].as_str().unwrap()).await;
+    assert_eq!(task.status, "failed");
+    assert!(state.routes.is_published(&id));
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+}
+
+#[tokio::test]
+async fn case_n_replaced_image_readiness_failure_then_start_keeps_serving_on_failed_pull() {
+    let (_, state, mut docker) = setup().await;
+    let id = deploy_image_app(&state, &docker, "blog", "blog:v1", Some(80)).await;
+    docker.exit_container(&apps::container_name_for(&id), 1);
+    apps::update_application(
+        &state.store,
+        &docker,
+        state.routes.as_ref(),
+        &id,
+        apps::ApplicationUpdate {
+            image: Some("blog:v2".into()),
+            web_port: Some(8080),
+            pull: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_failed_unrouted(&state, &id).await;
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v2");
+    docker.exited.lock().unwrap().clear();
+    apps::start_application(&state.store, &docker, state.routes.as_ref(), &id)
+        .await
+        .unwrap();
+    assert!(state.routes.is_published(&id));
+    docker.pull_failure = Some("manifest unknown".into());
+    fail_pull(
+        &state,
+        &docker,
+        &id,
+        apps::ApplicationUpdate {
+            image: Some("blog:missing".into()),
+            web_port: Some(9090),
+            ..Default::default()
+        },
+    )
+    .await;
+    let saved = apps::get_application(&state.store, &id).await.unwrap();
+    assert_eq!(saved.status, apps::STATUS_RUNNING);
+    assert!(saved.last_error.is_some());
+    assert!(state.routes.is_published(&id));
+    let serving = apps::serving_definition(&state.store, &saved)
+        .await
+        .unwrap();
+    assert_eq!(serving.image, "blog:v2");
+    assert_eq!(serving.web_port, Some(8080));
+    assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v2");
+}
+
+#[tokio::test]
+async fn case_o_unhealthy_sidecar_keeps_unchanged_compose_across_two_failures_and_reconcile() {
+    let (_, state, docker) = setup().await;
+    let id = deploy_blog(&state, &docker, "services:\n  web: {image: web:v1}\n").await;
+    let web = format!("sf-app-{id}-web");
+    let before = docker.container_state(&web).await.unwrap().unwrap();
+    for (service, yaml) in [
+        (
+            "sidecar",
+            "services:\n  web: {image: web:v1}\n  sidecar: {image: sidecar:v1}\n",
+        ),
+        (
+            "helper",
+            "services:\n  web: {image: web:v1}\n  helper: {image: helper:v1}\n",
+        ),
+    ] {
+        docker
+            .health
+            .lock()
+            .unwrap()
+            .insert(format!("sf-app-{id}-{service}"), "unhealthy".into());
+        apps::update_application(
+            &state.store,
+            &docker,
+            state.routes.as_ref(),
+            &id,
+            compose_update(yaml),
+        )
+        .await
+        .unwrap_err();
+        let after = docker.container_state(&web).await.unwrap().unwrap();
+        assert_eq!(
+            (after.id, after.started_at),
+            (before.id.clone(), before.started_at.clone())
+        );
+        assert_running_services(&state, &id, &["web"]).await;
+    }
+    let rebooted = reconcile_rebooted(state, &docker).await;
+    assert_running_services(&rebooted, &id, &["web"]).await;
 }
 
 #[tokio::test]

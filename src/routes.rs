@@ -20,6 +20,7 @@ pub const MAX_REDIRECTS: usize = 50;
 /// A trait rather than a pair of functions so the deploy path can be tested
 /// without standing up a listener.
 pub trait RouteStore: Send + Sync + 'static {
+    fn is_published(&self, id: &str) -> bool;
     fn publish(&self, app: &ApplicationRecord);
     fn withdraw(&self, id: &str);
     /// The Operator's setting for an Application that does not choose
@@ -289,6 +290,10 @@ impl ProxyRoutes {
 }
 
 impl RouteStore for ProxyRoutes {
+    fn is_published(&self, id: &str) -> bool {
+        self.table.is_published(id)
+    }
+
     fn publish(&self, app: &ApplicationRecord) {
         // Publishing an unpublished Application means taking down whatever
         // route its id held: it has no Hostname for the table to answer on.
@@ -359,6 +364,10 @@ impl FakeRoutes {
 }
 
 impl RouteStore for FakeRoutes {
+    fn is_published(&self, id: &str) -> bool {
+        self.published.lock().unwrap().contains_key(id)
+    }
+
     fn publish(&self, app: &ApplicationRecord) {
         if app.publication == Publication::Unpublished {
             self.withdraw(&app.id);
