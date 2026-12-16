@@ -20,6 +20,9 @@ repository="$PWD"
 if [[ "$target" == *-linux-* ]]; then
   [[ "$(zig version)" = 0.13.0 ]] || { echo "s6 releases require Zig 0.13.0" >&2; exit 1; }
 else
+  if [[ "$(uname -sm)" = "Darwin arm64" && "$cc_target" = x86_64 ]]; then
+    exec arch -x86_64 /bin/bash "$0" "$target"
+  fi
   [[ "$(uname -s)" = Darwin && "$(uname -m)" = "$cc_target" ]] || {
     echo "Build macOS s6 on a native $cc_target runner" >&2; exit 1;
   }
@@ -45,12 +48,14 @@ fetch() {
 fetch skalibs "$skalibs_version" "$skalibs_sha256"
 fetch s6 "$s6_version" "$s6_sha256"
 export CFLAGS=-Os
+configure_skalibs=(--disable-shared)
+configure_s6=(--disable-execline)
 if [[ "$target" == *-linux-* ]]; then
   export CC="zig cc -target $cc_target -mcpu=baseline"
-  configure_skalibs=(--host="$cc_target" --with-sysdep-devurandom=yes
+  configure_skalibs+=(--host="$cc_target" --with-sysdep-devurandom=yes
     --with-sysdep-posixspawnearlyreturn=no --with-sysdep-procselfexe=/proc/self/exe
     --with-sysdep-selectinfinite=yes)
-  configure_s6=(--host="$cc_target" --enable-static-libc)
+  configure_s6+=(--host="$cc_target" --enable-static-libc)
   make_tools=(AR='zig ar' RANLIB='zig ranlib')
   prefix=/usr/libexec/self-host/s6
 else
@@ -61,9 +66,7 @@ else
   # detect APIs such as pipe2 that crash s6-svscan on older Hosts.
   export MACOSX_DEPLOYMENT_TARGET=13.0
   CFLAGS="$CFLAGS -Werror=unguarded-availability-new"
-  configure_skalibs=()
-  configure_s6=()
-  make_tools=()
+  make_tools=(AR=ar RANLIB=ranlib)
   prefix="${SELF_HOST_S6_PREFIX:-/Library/PrivilegedHelperTools/dev.momoi.self-host.s6}"
   # select readability does not mean POLLHUP. The pinned skalibs version
   # otherwise makes s6-svscan fail on every macOS shutdown.
@@ -71,13 +74,13 @@ else
 fi
 (
   cd "$work/skalibs-$skalibs_version"
-  ./configure "${configure_skalibs[@]}" --prefix="$work/deps" --disable-shared
+  ./configure "${configure_skalibs[@]}" --prefix="$work/deps"
   make -j"${SELF_HOST_BUILD_JOBS:-2}" "${make_tools[@]}"
   make install "${make_tools[@]}"
 )
 (
   cd "$work/s6-$s6_version"
-  ./configure "${configure_s6[@]}" --disable-execline \
+  ./configure "${configure_s6[@]}" \
     --enable-absolute-paths --bindir="$prefix" --libexecdir="$prefix" \
     --with-sysdeps="$work/deps/lib/skalibs/sysdeps" \
     --with-include="$work/deps/include" --with-lib="$work/deps/lib"
