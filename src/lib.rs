@@ -1422,14 +1422,17 @@ impl From<apps::ApplicationRecord> for ApplicationResponse {
 /// status as recorded and the services as `missing`.
 async fn observed<S: StateStore>(
     state: &AppState<S>,
-    app: apps::ApplicationRecord,
+    mut app: apps::ApplicationRecord,
 ) -> ApplicationResponse {
     let services = if app.runtime.is_external() {
         Vec::new()
     } else if matches!(app.runtime, Runtime::Native(_)) {
         native::lifecycle::service_states(state.native.as_ref(), &app).await
+    } else if let Some(serving) = apps::serving_definition(&state.store, &app).await {
+        apps::service_states(state.docker.as_ref(), &serving).await
     } else {
-        apps::service_states(state.docker.as_ref(), &app).await
+        app.status = apps::STATUS_FAILED.into();
+        Vec::new()
     };
     let (status, last_error) = apps::live_status(&app, &services);
     let restarts = services
@@ -2869,6 +2872,12 @@ async fn http_status<S: StateStore>(
 ) -> Response {
     match apps::get_application(&state.store, &id).await {
         Ok(app) => {
+            let Some(app) = apps::serving_definition(&state.store, &app).await else {
+                return Json(HttpStatusResponse {
+                    readiness: HttpReadiness::Unknown.into(),
+                })
+                .into_response();
+            };
             let services = if app.runtime.is_external() {
                 Vec::new()
             } else if matches!(app.runtime, Runtime::Native(_)) {

@@ -9,6 +9,7 @@ use crate::store::{
     DevelopmentApplication, Publication, Runtime, StateStore, StoreError, VariableDelivery,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 pub const APP_CONTAINER_PORT: u16 = 80;
 
@@ -415,39 +416,286 @@ pub fn identity_labels(id: &str, name: &str) -> Vec<(String, String)> {
     ]
 }
 
-/// Records the outcome of a deploy against the row that was written *before*
-/// the deploy started, then hands back the caller's result.
-///
-/// A failed deploy still leaves a row behind. That is the point: the user
-/// typed a name and an image, and losing that on a bad image tag would mean
-/// retyping it instead of fixing one field.
-async fn record_outcome(
+fn deploy_failed(app: &ApplicationRecord) -> bool {
+    app.status == STATUS_FAILED || (app.status == STATUS_RUNNING && app.last_error.is_some())
+}
+
+pub(crate) const SERVING_KIND: &str = "serving-application";
+
+const SERVING: crate::collection::Collection<ApplicationRecord> =
+    crate::collection::Collection::new(SERVING_KIND);
+
+impl crate::collection::Keyed for ApplicationRecord {
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+}
+
+fn record_serving<'a>(
+    store: &'a impl StateStore,
+    app: &'a ApplicationRecord,
+    status: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
+    Box::pin(async move {
+        if app.runtime == Runtime::Container
+            && crate::postgres::metadata(store, &app.id).await?.is_none()
+        {
+            let mut serving = Box::new(app.clone());
+            serving.status = status.into();
+            serving.last_error = None;
+            SERVING.upsert(store, &serving).await?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn set_serving_status<'a>(
+    store: &'a impl StateStore,
+    id: &'a str,
+    status: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + 'a>> {
+    Box::pin(async move {
+        if let Some(mut serving) = SERVING.get(store, id).await?.map(Box::new) {
+            serving.status = status.into();
+            SERVING.upsert(store, &serving).await?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) async fn clear_serving(store: &impl StateStore, id: &str) -> Result<(), StoreError> {
+    SERVING.remove(store, id).await?;
+    Ok(())
+}
+
+async fn running_serving(store: &impl StateStore, id: &str) -> Option<Box<ApplicationRecord>> {
+    SERVING
+        .get(store, id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|snapshot| snapshot.status == STATUS_RUNNING)
+        .map(Box::new)
+}
+
+async fn has_serving(store: &impl StateStore, app: &ApplicationRecord) -> bool {
+    if app.runtime != Runtime::Container {
+        return true;
+    }
+    if crate::postgres::metadata(store, &app.id)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    running_serving(store, &app.id).await.is_some()
+}
+
+pub(crate) async fn serving_definition<'a>(
     store: &impl StateStore,
-    record: ApplicationRecord,
-    result: Result<(), DeployError>,
-) -> Result<ApplicationRecord, DeployError> {
-    match result {
-        Ok(()) => Ok(store
-            .set_application_outcome(&record.id, STATUS_RUNNING, None)
-            .await?),
-        Err(e) => {
-            // The deploy error is what the caller needs; a failure to write the
-            // reason down must not replace it.
-            let report =
-                crate::postgres::runtime_report(store, &record.id, ErrorReport::new(&e)).await;
-            let _ = store
-                .set_application_outcome(&record.id, STATUS_FAILED, Some(report))
-                .await;
-            Err(e)
+    app: &'a ApplicationRecord,
+) -> Option<Cow<'a, ApplicationRecord>> {
+    if app.runtime != Runtime::Container || app.status != STATUS_RUNNING || app.last_error.is_none()
+    {
+        return Some(Cow::Borrowed(app));
+    }
+    if crate::postgres::metadata(store, &app.id)
+        .await
+        .ok()?
+        .is_some()
+    {
+        return Some(Cow::Borrowed(app));
+    }
+    let snapshot = running_serving(store, &app.id).await?;
+    Some(Cow::Owned(ApplicationRecord {
+        image: snapshot.image,
+        compose: snapshot.compose,
+        web_service: snapshot.web_service,
+        web_port: snapshot.web_port,
+        ..app.clone()
+    }))
+}
+
+struct RunningWorkload {
+    snapshot: Option<Box<ApplicationRecord>>,
+    containers: std::collections::BTreeMap<String, (String, String)>,
+}
+
+impl RunningWorkload {
+    async fn instance(
+        docker: &(impl DockerRuntime + ?Sized),
+        name: &str,
+    ) -> Option<(String, String)> {
+        let state = docker.container_state(name).await.ok()??;
+        (state.is_running()
+            && state.health.as_deref() != Some("unhealthy")
+            && !state.id.is_empty()
+            && !state.started_at.is_empty())
+        .then_some((state.id, state.started_at))
+    }
+
+    async fn capture(
+        docker: &(impl DockerRuntime + ?Sized),
+        snapshot: Box<ApplicationRecord>,
+        keep_snapshot: bool,
+    ) -> Option<Self> {
+        let names = docker.application_containers(&snapshot.id).await.ok()?;
+        let mut containers = std::collections::BTreeMap::new();
+        for (_, name) in containers_of(&snapshot) {
+            if !names.contains(&name) {
+                return None;
+            }
+            let instance = Self::instance(docker, &name).await?;
+            containers.insert(name, instance);
+        }
+        (!containers.is_empty()).then_some(Self {
+            snapshot: keep_snapshot.then_some(snapshot),
+            containers,
+        })
+    }
+
+    async fn inspect_serving(
+        store: &impl StateStore,
+        docker: &(impl DockerRuntime + ?Sized),
+        id: &str,
+    ) -> Option<Self> {
+        let snapshot = SERVING.get(store, id).await.ok()??;
+        Self::capture(docker, Box::new(snapshot), true).await
+    }
+
+    fn inspect<'a>(
+        store: &'a impl StateStore,
+        docker: &'a (impl DockerRuntime + ?Sized),
+        routes: &'a (impl RouteStore + ?Sized),
+        app: &'a ApplicationRecord,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Self>> + Send + 'a>> {
+        Box::pin(async move {
+            if app.publication == Publication::Web && !routes.is_published(&app.id) {
+                return None;
+            }
+            let managed_postgres = crate::postgres::metadata(store, &app.id)
+                .await
+                .ok()?
+                .is_some();
+            let snapshot = if managed_postgres {
+                (app.status == STATUS_RUNNING).then(|| Box::new(app.clone()))?
+            } else {
+                running_serving(store, &app.id).await?
+            };
+            Self::capture(docker, snapshot, !managed_postgres).await
+        })
+    }
+
+    async fn unchanged(&self, docker: &(impl DockerRuntime + ?Sized)) -> bool {
+        for (name, instance) in &self.containers {
+            if Self::instance(docker, name).await.as_ref() != Some(instance) {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn restore_if_unchanged(
+        self,
+        store: &impl StateStore,
+        docker: &(impl DockerRuntime + ?Sized),
+    ) -> bool {
+        if !self.unchanged(docker).await {
+            return false;
+        }
+        match self.snapshot {
+            Some(snapshot) => record_serving(store, &snapshot, &snapshot.status)
+                .await
+                .is_ok(),
+            None => true,
         }
     }
 }
 
-async fn start_container(
+enum WorkloadChange {
+    Up,
+    Pinned,
+    Recreate,
+}
+
+enum PreparedWorkload {
+    Compose(Box<ComposeProject>),
+    Container(Box<ApplicationContainer>),
+}
+
+fn apply_workload<'a>(
+    store: &'a impl StateStore,
+    docker: &'a (impl DockerRuntime + ?Sized),
+    app: &'a ApplicationRecord,
+    change: WorkloadChange,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DeployError>> + Send + 'a>> {
+    Box::pin(async move {
+        let prepared = if app.compose.is_some() {
+            PreparedWorkload::Compose(Box::new(project_for(store, app).await?))
+        } else {
+            PreparedWorkload::Container(Box::new(prepare_container(store, docker, app).await?))
+        };
+        let previous = RunningWorkload::inspect_serving(store, docker, &app.id).await;
+        clear_serving(store, &app.id).await?;
+        let outcome = match prepared {
+            PreparedWorkload::Compose(project) => match change {
+                WorkloadChange::Up => docker.compose_up(&project).await,
+                WorkloadChange::Pinned => docker.compose_up_pinned(&project).await,
+                WorkloadChange::Recreate => docker.compose_recreate(&project).await,
+            },
+            PreparedWorkload::Container(container) => docker.run_application(*container).await,
+        };
+        if let Err(error) = outcome {
+            if let Some(previous) = previous {
+                previous.restore_if_unchanged(store, docker).await;
+            }
+            return Err(error.into());
+        }
+        record_serving(store, app, STATUS_PENDING).await?;
+        Ok(())
+    })
+}
+
+async fn record_failure(
+    store: &impl StateStore,
+    docker: &(impl DockerRuntime + ?Sized),
+    routes: &(impl RouteStore + ?Sized),
+    record: &ApplicationRecord,
+    previous: Option<RunningWorkload>,
+    report: Option<ErrorReport>,
+) {
+    let unchanged = match previous {
+        Some(previous)
+            if record.publication == Publication::Unpublished
+                || routes.is_published(&record.id) =>
+        {
+            previous.restore_if_unchanged(store, docker).await
+        }
+        _ => false,
+    };
+    let status = if unchanged {
+        STATUS_RUNNING
+    } else {
+        let _ = set_serving_status(store, &record.id, STATUS_FAILED).await;
+        STATUS_FAILED
+    };
+    let saved = store
+        .set_application_outcome(&record.id, status, report)
+        .await;
+    if unchanged && let Ok(current) = saved {
+        routes.publish(&current);
+    } else {
+        routes.withdraw(&record.id);
+    }
+}
+
+async fn prepare_container(
     store: &impl StateStore,
     docker: &(impl DockerRuntime + ?Sized),
     record: &ApplicationRecord,
-) -> Result<(), DeployError> {
+) -> Result<ApplicationContainer, DeployError> {
     let env = store
         .get_all_env(&record.id)
         .await?
@@ -456,22 +704,28 @@ async fn start_container(
         .collect();
 
     let plan = ensure_application_networks(store, docker, record).await?;
+    if docker.image_id(&record.image).await?.is_none() {
+        if record.source != SOURCE_IMAGE || crate::docker::built_on_host(&record.image) {
+            return Err(DeployError::Readiness(format!(
+                "image '{}' is unavailable locally",
+                record.image
+            )));
+        }
+        docker.pull_image(&record.image).await?;
+    }
     let mut labels = identity_labels(&record.id, &record.name);
     if record.git.is_some() {
         labels.push(("sf.source".into(), "git".into()));
     }
-    docker
-        .run_application(ApplicationContainer {
-            name: container_name_for(&record.id),
-            image: record.image.clone(),
-            labels,
-            network: plan.primary_network,
-            additional_networks: plan.additional_networks,
-            ports: web_target_publication(record),
-            env,
-        })
-        .await?;
-    Ok(())
+    Ok(ApplicationContainer {
+        name: container_name_for(&record.id),
+        image: record.image.clone(),
+        labels,
+        network: plan.primary_network,
+        additional_networks: plan.additional_networks,
+        ports: web_target_publication(record),
+        env,
+    })
 }
 
 /// What a deploy request says beyond the Application's definition: where it
@@ -811,6 +1065,15 @@ pub struct PendingDeploy {
 }
 
 impl PendingDeploy {
+    async fn save(
+        store: &impl StateStore,
+        record: ApplicationRecord,
+        work: DeployWork,
+    ) -> Result<Self, DeployError> {
+        store.insert_application(&record).await?;
+        Ok(Self { record, work })
+    }
+
     pub(crate) fn managed_compose(record: ApplicationRecord) -> Self {
         Self {
             record,
@@ -1092,12 +1355,7 @@ pub async fn prepare_deploy_from_image(
     let mut record =
         pending_record(store, name, image.to_string(), SOURCE_IMAGE, None, &options).await?;
     record.web_port = web_port;
-    store.insert_application(&record).await?;
-
-    Ok(PendingDeploy {
-        record,
-        work: DeployWork::Pull,
-    })
+    PendingDeploy::save(store, record, DeployWork::Pull).await
 }
 
 fn validate_image_web_port(web_port: Option<u16>) -> Result<(), DeployError> {
@@ -1188,12 +1446,7 @@ pub async fn prepare_deploy_from_compose(
         &options,
     )
     .await?;
-    store.insert_application(&record).await?;
-
-    Ok(PendingDeploy {
-        record,
-        work: DeployWork::ComposeUp,
-    })
+    PendingDeploy::save(store, record, DeployWork::ComposeUp).await
 }
 
 /// The Variables a deploy under `name` can already count on: the existing
@@ -1247,11 +1500,7 @@ pub async fn prepare_deploy_from_development(
     )
     .await?;
     record.development = Some(development);
-    store.insert_application(&record).await?;
-    Ok(PendingDeploy {
-        record,
-        work: DeployWork::ComposeUp,
-    })
+    PendingDeploy::save(store, record, DeployWork::ComposeUp).await
 }
 
 /// The Compose project name doubles as the container prefix, so `docker ps`
@@ -1344,61 +1593,80 @@ pub async fn finish_deploy_reporting(
 ) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
     let PendingDeploy { record, work } = pending;
 
+    if matches!(work, DeployWork::NetworksOnly) {
+        reconcile_private_connections(store, docker).await?;
+    }
+    let current = get_application(store, &record.id).await?;
     if matches!(work, DeployWork::Settled | DeployWork::NetworksOnly) {
-        if matches!(work, DeployWork::NetworksOnly) {
-            reconcile_private_connections(store, docker).await?;
-        }
-        let current = get_application(store, &record.id).await?;
         if current.status == STATUS_RUNNING {
             routes.publish(&current);
-        } else {
+        } else if current.status != STATUS_PENDING {
             routes.withdraw(&current.id);
         }
         return Ok((current, Vec::new()));
     }
 
+    let previous = RunningWorkload::inspect(store, docker, routes, &record).await;
+    Box::pin(run_deploy(store, docker, routes, record, work, previous)).await
+}
+
+async fn run_deploy(
+    store: &impl StateStore,
+    docker: &(impl DockerRuntime + ?Sized),
+    routes: &(impl RouteStore + ?Sized),
+    record: ApplicationRecord,
+    work: DeployWork,
+    previous: Option<RunningWorkload>,
+) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
     let mut deployment = crate::deployments::begin(store, &record).await?;
     let mut changes = Vec::new();
     let result = async {
         reconcile_private_connections(store, docker).await?;
         ensure_application_networks(store, docker, &record).await?;
-        match &work {
-            DeployWork::Pull => docker.pull_image(&record.image).await?,
-            DeployWork::Build { path } => docker.build_image(path, &record.image).await?,
-            DeployWork::Recreate { pull } => {
-                if *pull {
-                    changes = pull_images(docker, std::slice::from_ref(&record.image)).await?;
-                }
-                let _ = docker
-                    .remove_container(&container_name_for(&record.id))
-                    .await;
+        let change = match &work {
+            DeployWork::Pull => {
+                docker.pull_image(&record.image).await?;
+                WorkloadChange::Up
             }
-            DeployWork::ComposeUp | DeployWork::PullComposeUp | DeployWork::RecoverCompose => {
-                if matches!(work, DeployWork::PullComposeUp) {
-                    changes = pull_images(docker, &registry_images(&record)).await?;
-                }
-                let project = project_for(store, &record).await?;
-                if matches!(work, DeployWork::RecoverCompose) {
-                    docker.compose_up_pinned(&project).await?;
-                } else {
-                    docker.compose_up(&project).await?;
-                }
-                return crate::deployments::complete(store, docker, &mut deployment).await;
+            DeployWork::Build { path } => {
+                docker.build_image(path, &record.image).await?;
+                WorkloadChange::Up
             }
+            DeployWork::Recreate { pull: true } => {
+                changes = pull_images(docker, std::slice::from_ref(&record.image)).await?;
+                WorkloadChange::Up
+            }
+            DeployWork::Recreate { pull: false } | DeployWork::ComposeUp => WorkloadChange::Up,
+            DeployWork::PullComposeUp => {
+                changes = pull_images(docker, &registry_images(&record)).await?;
+                WorkloadChange::Up
+            }
+            DeployWork::RecoverCompose => WorkloadChange::Pinned,
             DeployWork::Native { .. } => return Err(DeployError::NativeUnavailable),
             DeployWork::Settled | DeployWork::NetworksOnly => unreachable!(),
-        }
-        start_container(store, docker, &record).await?;
+        };
+        apply_workload(store, docker, &record, change).await?;
         crate::deployments::complete(store, docker, &mut deployment).await
     }
     .await;
 
-    if let Err(error) = &result {
-        crate::deployments::failed(store, &mut deployment, error).await;
-        routes.withdraw(&record.id);
+    if let Err(error) = result {
+        crate::deployments::failed(store, &mut deployment, &error).await;
+        Box::pin(record_failure(
+            store,
+            docker,
+            routes,
+            &record,
+            previous,
+            deployment.error,
+        ))
+        .await;
+        return Err(error);
     }
-    let current = record_outcome(store, record, result).await?;
-    // Publish after the container is up, using the names currently on record.
+    let current = store
+        .set_application_outcome(&record.id, STATUS_RUNNING, None)
+        .await?;
+    set_serving_status(store, &record.id, STATUS_RUNNING).await?;
     routes.publish(&current);
     Ok((current, changes))
 }
@@ -1432,6 +1700,7 @@ pub(crate) async fn restore_snapshot(
         }
         snapshot.last_error = None;
         store.insert_application(&snapshot).await?;
+        clear_serving(store, &snapshot.id).await?;
         routes.withdraw(&snapshot.id);
         return Ok(());
     }
@@ -1442,18 +1711,10 @@ pub(crate) async fn restore_snapshot(
     } else {
         DeployWork::Recreate { pull: false }
     };
-    store.insert_application(&snapshot).await?;
-    finish_deploy(
-        store,
-        docker,
-        routes,
-        PendingDeploy {
-            record: snapshot,
-            work,
-        },
-    )
-    .await
-    .map(drop)
+    let pending = PendingDeploy::save(store, snapshot, work).await?;
+    finish_deploy(store, docker, routes, pending)
+        .await
+        .map(drop)
 }
 
 /// Gives an Application deployed before the Platform served HTTP itself a Host
@@ -1475,19 +1736,10 @@ async fn give_web_target_port(
     let mut published = app.clone();
     published.web_target_port = Some(port);
 
-    if published.compose.is_some() {
-        docker
-            .compose_up(&project_for(store, &published).await?)
-            .await?;
-    } else {
-        // Already gone is the state the recreate wanted.
-        let _ = docker
-            .remove_container(&container_name_for(&published.id))
-            .await;
-        start_container(store, docker, &published).await?;
-    }
+    apply_workload(store, docker, &published, WorkloadChange::Up).await?;
 
     store.insert_application(&published).await?;
+    set_serving_status(store, &published.id, STATUS_RUNNING).await?;
     *app = published;
     Ok(port)
 }
@@ -1554,6 +1806,7 @@ pub async fn reconcile(
             }
 
             store.insert_application(&app).await?;
+            set_serving_status(store, &app.id, &app.status).await?;
         }
 
         // An unpublished Application never gets a Host port: nothing routes
@@ -1818,8 +2071,6 @@ pub async fn prepare_update(
     }
     let pull = update.pull && !registry_images(&record).is_empty();
 
-    store.insert_application(&record).await?;
-
     // Only the image is Docker's business. A rename, a new Hostname, an
     // added alias and a new web target are all a route rewrite, which costs
     // no downtime. How Variables reach a project is part of the rendered
@@ -1827,7 +2078,7 @@ pub async fn prepare_update(
     // web port on the Host, so a new one means a new container. A failed
     // Application is redeployed whatever changed: that is what Retry is for.
     let needs_docker = pull
-        || current.status == STATUS_FAILED
+        || deploy_failed(&current)
         || network_changed
         || if current.compose.is_some() {
             file_changed
@@ -1850,23 +2101,18 @@ pub async fn prepare_update(
         });
     }
 
-    if current.compose.is_some() {
-        return Ok(PendingDeploy {
-            record,
-            work: if pull {
-                DeployWork::PullComposeUp
-            } else {
-                DeployWork::ComposeUp
-            },
-        });
-    }
-
-    Ok(PendingDeploy {
-        record,
-        work: DeployWork::Recreate {
+    let work = if current.compose.is_some() {
+        if pull {
+            DeployWork::PullComposeUp
+        } else {
+            DeployWork::ComposeUp
+        }
+    } else {
+        DeployWork::Recreate {
             pull: pull || (image_changed && current.source == SOURCE_IMAGE),
-        },
-    })
+        }
+    };
+    PendingDeploy::save(store, record, work).await
 }
 
 /// Saves new aliases or path rules and nothing else. What runs is untouched,
@@ -1937,14 +2183,14 @@ pub async fn prepare_deploy_from_path(
     if record.image.is_empty() {
         record.image = format!("self-host-{}:latest", record.id);
     }
-    store.insert_application(&record).await?;
-
-    Ok(PendingDeploy {
+    PendingDeploy::save(
+        store,
         record,
-        work: DeployWork::Build {
+        DeployWork::Build {
             path: path.to_string(),
         },
-    })
+    )
+    .await
 }
 
 pub async fn deploy_from_path(
@@ -2106,6 +2352,7 @@ pub async fn remove_application(
     }
 
     store.delete_application(&app.id).await?;
+    clear_serving(store, &app.id).await?;
 
     match project {
         // Without `delete_data`, containers go and named volumes and the data
@@ -2242,9 +2489,11 @@ pub async fn stop_application(
         docker.stop_container(&container_name_for(&app.id)).await?;
     }
 
-    Ok(store
+    let current = store
         .set_application_outcome(id, STATUS_STOPPED, None)
-        .await?)
+        .await?;
+    set_serving_status(store, id, STATUS_STOPPED).await?;
+    Ok(current)
 }
 
 /// Starts what is already there. A failed Application has nothing to start
@@ -2264,23 +2513,40 @@ pub async fn start_application(
         routes.publish(&current);
         return Ok(current);
     }
+    let previous = RunningWorkload::inspect(store, docker, routes, &app).await;
     let result = async {
         reconcile_private_connections(store, docker).await?;
-        if app.compose.is_some() {
-            docker.compose_up(&project_for(store, &app).await?).await?;
-        } else if docker
-            .container_state(&container_name_for(&app.id))
-            .await?
-            .is_none()
+        if app.compose.is_some()
+            || docker
+                .container_state(&container_name_for(&app.id))
+                .await?
+                .is_none()
         {
-            start_container(store, docker, &app).await?;
+            apply_workload(store, docker, &app, WorkloadChange::Up).await?;
+            Ok(true)
         } else {
             docker.start_container(&container_name_for(&app.id)).await?;
+            Ok(false)
         }
-        Ok(())
     }
     .await;
-    let current = record_outcome(store, app, result).await?;
+    let applied = match result {
+        Ok(applied) => applied,
+        Err(error) => {
+            let report = crate::postgres::runtime_report(store, id, ErrorReport::new(&error)).await;
+            record_failure(store, docker, routes, &app, previous, Some(report)).await;
+            return Err(error);
+        }
+    };
+    let last_error = if !applied && app.status == STATUS_RUNNING {
+        app.last_error
+    } else {
+        None
+    };
+    let current = store
+        .set_application_outcome(id, STATUS_RUNNING, last_error)
+        .await?;
+    set_serving_status(store, id, STATUS_RUNNING).await?;
     routes.publish(&current);
     Ok(current)
 }
@@ -2312,6 +2578,7 @@ pub async fn restart_application(
     } else {
         Vec::new()
     };
+    let previous = RunningWorkload::inspect(store, docker, routes, &app).await;
     let changes = pull_images(docker, &images).await?;
     let mut deployment = if images.is_empty() {
         None
@@ -2323,26 +2590,18 @@ pub async fn restart_application(
         Some(deployment)
     };
     let result = async {
-        match (app.compose.is_some(), images.is_empty()) {
-            (true, true) => {
+        if images.is_empty() {
+            if app.compose.is_some() {
                 docker
                     .compose_restart(&project_for(store, &app).await?)
-                    .await?
-            }
-            (true, false) => {
-                docker
-                    .compose_recreate(&project_for(store, &app).await?)
-                    .await?
-            }
-            (false, true) => {
+                    .await?;
+            } else {
                 docker
                     .restart_container(&container_name_for(&app.id))
-                    .await?
+                    .await?;
             }
-            (false, false) => {
-                let _ = docker.remove_container(&container_name_for(&app.id)).await;
-                start_container(store, docker, &app).await?;
-            }
+        } else {
+            apply_workload(store, docker, &app, WorkloadChange::Recreate).await?;
         }
         if let Some(deployment) = &mut deployment {
             crate::deployments::complete(store, docker, deployment).await?;
@@ -2350,11 +2609,25 @@ pub async fn restart_application(
         Ok(())
     }
     .await;
-    if let (Some(deployment), Err(error)) = (&mut deployment, &result) {
-        crate::deployments::failed(store, deployment, error).await;
-        routes.withdraw(&app.id);
+    if let Err(error) = result {
+        let report = if let Some(mut deployment) = deployment {
+            crate::deployments::failed(store, &mut deployment, &error).await;
+            deployment.error
+        } else {
+            Some(crate::postgres::runtime_report(store, id, ErrorReport::new(&error)).await)
+        };
+        record_failure(store, docker, routes, &app, previous, report).await;
+        return Err(error);
     }
-    let current = record_outcome(store, app, result).await?;
+    let last_error = if deployment.is_none() && app.status == STATUS_RUNNING {
+        app.last_error
+    } else {
+        None
+    };
+    let current = store
+        .set_application_outcome(id, STATUS_RUNNING, last_error)
+        .await?;
+    set_serving_status(store, id, STATUS_RUNNING).await?;
     routes.publish(&current);
     Ok((current, changes))
 }
@@ -2545,7 +2818,7 @@ pub fn live_status(
         .collect();
 
     if reasons.is_empty() {
-        return (STATUS_RUNNING.into(), None);
+        return (STATUS_RUNNING.into(), record.last_error.clone());
     }
 
     (
@@ -2682,43 +2955,32 @@ pub(crate) async fn change_env(
         Some(value) => store.set_env(app_id, key, value).await?,
         None => store.unset_env(app_id, key).await?,
     }
-    // A failed deploy is finished by Retry, which redeploys and records the
-    // outcome. Until then the Variables are only saved, so required ones can
-    // be set one at a time (ADR-0030).
-    if app.status == STATUS_FAILED {
+    let app = store
+        .get_application(app_id)
+        .await?
+        .ok_or_else(|| EnvError::NotFound(app_id.into()))?;
+    if deploy_failed(&app) || app.status == STATUS_PENDING {
         return Ok(());
     }
-    recreate_with_env(store, docker, app_id).await
+    recreate_with_env(store, docker, &app).await
 }
 
 async fn recreate_with_env(
     store: &impl StateStore,
     docker: &(impl DockerRuntime + ?Sized),
-    app_id: &str,
+    app: &ApplicationRecord,
 ) -> Result<(), EnvError> {
-    let app = store
-        .get_application(app_id)
-        .await?
-        .ok_or_else(|| EnvError::NotFound(app_id.into()))?;
-    let app = &app;
-
     ensure_application_networks(store, docker, app)
         .await
         .map_err(EnvError::Definition)?;
-    if app.compose.is_some() {
-        let project = project_for(store, app)
-            .await
-            .map_err(EnvError::Definition)?;
-        docker.compose_up(&project).await?;
-    } else {
-        docker
-            .remove_container(&container_name_for(&app.id))
-            .await?;
-        start_container(store, docker, app)
-            .await
-            .map_err(EnvError::Definition)?;
-    }
-
+    apply_workload(store, docker, app, WorkloadChange::Up)
+        .await
+        .map_err(|error| match error {
+            DeployError::Docker(e) => EnvError::Docker(e),
+            DeployError::Store(e) => EnvError::Store(e),
+            other => EnvError::Definition(other),
+        })?;
+    set_serving_status(store, &app.id, &app.status).await?;
     Ok(())
 }
 
@@ -3127,28 +3389,6 @@ pub async fn finish_git_deploy(
     pending: PendingGitDeploy,
     timeouts: crate::settings::SourceTimeouts,
 ) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
-    let id = pending.record.id.clone();
-    let result = finish_git_deploy_inner(store, docker, routes, pending, timeouts).await;
-    if let Err(error) = &result
-        && let Ok(current) = get_application(store, &id).await
-        && current.git_build.is_none()
-        && current.status == STATUS_PENDING
-    {
-        let _ = store
-            .set_application_outcome(&id, STATUS_FAILED, Some(ErrorReport::new(error)))
-            .await;
-        routes.withdraw(&id);
-    }
-    result
-}
-
-async fn finish_git_deploy_inner(
-    store: &impl StateStore,
-    docker: &(impl DockerRuntime + ?Sized),
-    routes: &(impl RouteStore + ?Sized),
-    pending: PendingGitDeploy,
-    timeouts: crate::settings::SourceTimeouts,
-) -> Result<(ApplicationRecord, Vec<crate::audit::Change>), DeployError> {
     let current = get_application(store, &pending.record.id).await?;
     check_expected_git_revision(&current, pending.expected_git_revision.as_deref())?;
     validate_reviewed_revision(&pending.source, pending.source_revision.as_deref())?;
@@ -3165,39 +3405,105 @@ async fn finish_git_deploy_inner(
     } else {
         None
     };
-    let result = crate::source::build(
+    let mut record = match build_git_candidate(store, docker, &pending, pinned, timeouts).await {
+        Ok(record) => record,
+        Err(error) => {
+            if current.status != STATUS_STOPPED {
+                let mut deployment = crate::deployments::begin(store, &pending.record).await?;
+                deployment.revision = pinned
+                    .or(pending.source.revision.as_deref())
+                    .map(str::to_owned);
+                crate::deployments::failed(store, &mut deployment, &error).await;
+                let status =
+                    if current.status == STATUS_RUNNING && has_serving(store, &current).await {
+                        STATUS_RUNNING
+                    } else {
+                        routes.withdraw(&current.id);
+                        let _ = set_serving_status(store, &current.id, STATUS_FAILED).await;
+                        STATUS_FAILED
+                    };
+                let _ = store
+                    .set_application_outcome(&current.id, status, deployment.error)
+                    .await;
+            }
+            return Err(error);
+        }
+    };
+    let mut changes = Vec::new();
+    if let (Some(before), Some(after)) = (&current.git_build, &record.git_build)
+        && before.revision != after.revision
+    {
+        changes.push(crate::audit::Change {
+            setting: "Git revision".into(),
+            from: before.revision.clone(),
+            to: after.revision.clone(),
+        });
+    }
+    if current.status == STATUS_STOPPED {
+        if current.compose.is_some() {
+            docker
+                .compose_down(&project_for(store, &current).await?)
+                .await?;
+        } else if docker
+            .container_state(&container_name_for(&current.id))
+            .await?
+            .is_some()
+        {
+            docker
+                .remove_container(&container_name_for(&current.id))
+                .await?;
+        }
+        record.status = STATUS_STOPPED.into();
+        record.last_error = None;
+        store.insert_application(&record).await?;
+        clear_serving(store, &record.id).await?;
+        routes.withdraw(&record.id);
+        return Ok((record, changes));
+    }
+    let previous = RunningWorkload::inspect(store, docker, routes, &current).await;
+    record.status = STATUS_PENDING.into();
+    record.last_error = None;
+    let work = if record.compose.is_some() {
+        DeployWork::ComposeUp
+    } else {
+        DeployWork::Recreate { pull: false }
+    };
+    store.insert_application(&record).await?;
+    let (record, mut runtime_changes) = crate::audit::staged(
+        "deploy",
+        "Start Application",
+        "Application started.",
+        run_deploy(store, docker, routes, record, work, previous),
+    )
+    .await?;
+    changes.append(&mut runtime_changes);
+    Ok((record, changes))
+}
+
+async fn build_git_candidate(
+    store: &impl StateStore,
+    docker: &(impl DockerRuntime + ?Sized),
+    pending: &PendingGitDeploy,
+    pinned: Option<&str>,
+    timeouts: crate::settings::SourceTimeouts,
+) -> Result<ApplicationRecord, DeployError> {
+    let built = crate::source::build(
         &crate::source::private_root(),
-        &current.id,
+        &pending.record.id,
         &pending.source,
         pinned,
         docker,
         timeouts,
     )
-    .await;
-    let built = match result {
-        Ok(built) => built,
-        Err(error) => {
-            if current.git_build.is_none() && current.status == STATUS_PENDING {
-                store
-                    .set_application_outcome(
-                        &current.id,
-                        STATUS_FAILED,
-                        Some(ErrorReport::new(&error)),
-                    )
-                    .await?;
-                routes.withdraw(&current.id);
-            }
-            return Err(error.into());
-        }
-    };
-    let mut record = get_application(store, &current.id).await?;
+    .await?;
+    let mut record = get_application(store, &pending.record.id).await?;
     check_expected_git_revision(&record, pending.expected_git_revision.as_deref())?;
     if let Some(update) = &pending.update {
         apply_git_update(store, &mut record, update).await?;
     }
     record.image = built.image;
     record.compose = built.compose;
-    record.git = Some(pending.source);
+    record.git = Some(pending.source.clone());
     record.git_build = Some(built.build);
     record.source = SOURCE_GIT.into();
     if let Some(compose) = &record.compose {
@@ -3229,53 +3535,7 @@ async fn finish_git_deploy_inner(
     }
     validate_routing(store, &record).await?;
     validate_connectivity(store, &record).await?;
-    let mut changes = Vec::new();
-    if let (Some(before), Some(after)) = (&current.git_build, &record.git_build)
-        && before.revision != after.revision
-    {
-        changes.push(crate::audit::Change {
-            setting: "Git revision".into(),
-            from: before.revision.clone(),
-            to: after.revision.clone(),
-        });
-    }
-    if current.status == STATUS_STOPPED {
-        if current.compose.is_some() {
-            docker
-                .compose_down(&project_for(store, &current).await?)
-                .await?;
-        } else if docker
-            .container_state(&container_name_for(&current.id))
-            .await?
-            .is_some()
-        {
-            docker
-                .remove_container(&container_name_for(&current.id))
-                .await?;
-        }
-        record.status = STATUS_STOPPED.into();
-        record.last_error = None;
-        store.insert_application(&record).await?;
-        routes.withdraw(&record.id);
-        return Ok((record, changes));
-    }
-    record.status = STATUS_PENDING.into();
-    record.last_error = None;
-    let work = if record.compose.is_some() {
-        DeployWork::ComposeUp
-    } else {
-        DeployWork::Recreate { pull: false }
-    };
-    store.insert_application(&record).await?;
-    let (record, mut runtime_changes) = crate::audit::staged(
-        "deploy",
-        "Start Application",
-        "Application started.",
-        finish_deploy_reporting(store, docker, routes, PendingDeploy { record, work }),
-    )
-    .await?;
-    changes.append(&mut runtime_changes);
-    Ok((record, changes))
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -4759,6 +5019,288 @@ services:
     }
 
     #[tokio::test]
+    async fn restarting_the_old_container_keeps_the_failed_deploy_retryable() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let app = deploy_from_image(
+            &store,
+            &docker,
+            &routes,
+            "blog",
+            "blog:v1",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        docker.pull_failure = Some("manifest unknown".into());
+        let update = ApplicationUpdate {
+            image: Some("sf-img-missing".into()),
+            ..Default::default()
+        };
+        update_application(&store, &docker, &routes, &app.id, update)
+            .await
+            .unwrap_err();
+        let failure = get_application(&store, &app.id)
+            .await
+            .unwrap()
+            .last_error
+            .unwrap();
+        for pull in [false, true] {
+            let (app, changes) = restart_application(&store, &docker, &routes, &app.id, pull)
+                .await
+                .unwrap();
+            assert!(changes.is_empty());
+            assert_eq!(app.last_error.as_ref(), Some(&failure));
+            assert!(routes.is_published(&app.id));
+        }
+        let retry = prepare_update(&store, &app.id, Default::default())
+            .await
+            .unwrap();
+        assert!(!retry.is_settled());
+    }
+
+    #[tokio::test]
+    async fn a_restart_render_error_keeps_only_a_running_project_routed() {
+        let store = initialized_store().await;
+        let docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let app = deploy_hermes(&store, &docker, &routes).await;
+        let update = ApplicationUpdate {
+            compose: Some(HERMES.replace("DASHBOARD=1", "DASHBOARD=${REQUIRED:?required}")),
+            ..Default::default()
+        };
+        update_application(&store, &docker, &routes, &app.id, update)
+            .await
+            .unwrap_err();
+        for status in [STATUS_RUNNING, STATUS_FAILED] {
+            if status == STATUS_FAILED {
+                docker.exit_container(&containers_of(&app)[0].1, 1);
+            }
+            let error = restart_application(&store, &docker, &routes, &app.id, false)
+                .await
+                .unwrap_err();
+            let saved = get_application(&store, &app.id).await.unwrap();
+            assert_eq!(saved.status, status);
+            assert_eq!(saved.last_error, Some(ErrorReport::new(&error)));
+            assert_eq!(routes.is_published(&app.id), status == STATUS_RUNNING);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_candidate_only_service_does_not_take_the_old_project_down() {
+        let store = initialized_store().await;
+        let docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let app = deploy_hermes(&store, &docker, &routes).await;
+        let update = ApplicationUpdate {
+            compose: Some(format!("{HERMES}  extra: {{image: extra}}\n")),
+            ..Default::default()
+        };
+        let pending = prepare_update(&store, &app.id, update).await.unwrap();
+        let previous = RunningWorkload::inspect(&store, &docker, &routes, &pending.record).await;
+        let name = compose_app::container_name(&project_name_for(&app.id), "extra");
+        docker.projects.lock().unwrap()[0]
+            .containers
+            .push(("extra".into(), name.clone()));
+        docker.exit_container(&name, 1);
+        record_failure(
+            &store,
+            &docker,
+            &routes,
+            &pending.record,
+            previous,
+            Some(ErrorReport::plain("extra exited")),
+        )
+        .await;
+        let saved = get_application(&store, &app.id).await.unwrap();
+        let serving = serving_definition(&store, &saved).await.unwrap();
+        let services = service_states(&docker, &serving).await;
+        assert_eq!(live_status(&saved, &services).0, STATUS_RUNNING);
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].service, "hermes");
+        assert!(routes.is_published(&app.id));
+        assert!(
+            RunningWorkload::inspect(&store, &docker, &routes, &saved)
+                .await
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_surviving_sidecar_cannot_hide_a_missing_previous_web_target() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let pending = prepare_deploy_from_compose(
+            &store,
+            "blog",
+            "services:\n  web: {image: blog}\n  db: {image: db}",
+            Some("web"),
+            Some(80),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let app = finish_deploy(&store, &docker, &routes, pending)
+            .await
+            .unwrap();
+        docker.compose_failure = Some("manifest unknown".into());
+        let update = ApplicationUpdate {
+            compose: Some("services:\n  next: {image: missing}\n  db: {image: db}".into()),
+            web_service: Some("next".into()),
+            ..Default::default()
+        };
+        update_application(&store, &docker, &routes, &app.id, update)
+            .await
+            .unwrap_err();
+        let saved = get_application(&store, &app.id).await.unwrap();
+        assert_eq!(saved.status, STATUS_RUNNING);
+        docker.projects.lock().unwrap()[0]
+            .containers
+            .retain(|(service, _)| service != "web");
+        let serving = serving_definition(&store, &saved).await.unwrap();
+        let services = service_states(&docker, &serving).await;
+        let previous = RunningWorkload::inspect(&store, &docker, &routes, &saved).await;
+        assert_eq!(live_status(&saved, &services).0, STATUS_FAILED);
+        assert!(previous.is_none());
+        assert!(
+            services
+                .iter()
+                .any(|s| s.service == "web" && s.state == "missing")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_web_target_change_keeps_the_previous_service_visible_after_restart() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let app = deploy_hermes(&store, &docker, &routes).await;
+        let target = routes.get(&app.id).unwrap().target;
+        docker.compose_failure = Some("manifest unknown".into());
+        let update = ApplicationUpdate {
+            hostname: Some("new.home.lan".into()),
+            compose: Some("services:\n  web: {image: web:missing}".into()),
+            web_service: Some("web".into()),
+            web_port: Some(8080),
+            ..Default::default()
+        };
+        update_application(&store, &docker, &routes, &app.id, update)
+            .await
+            .unwrap_err();
+        let published = routes.get(&app.id).unwrap();
+        assert_eq!(published.target, target);
+        assert_eq!(published.hostnames, ["new.home.lan"]);
+        let routes = FakeRoutes::new();
+        reconcile(&store, &docker, &routes).await.unwrap();
+        assert_eq!(routes.get(&app.id).unwrap(), published);
+        let saved = get_application(&store, &app.id).await.unwrap();
+        let serving = serving_definition(&store, &saved).await.unwrap();
+        let services = service_states(&docker, &serving).await;
+        assert_eq!(services[0].service, "hermes");
+        let (status, error) = live_status(&saved, &services);
+        assert_eq!(status, STATUS_RUNNING);
+        assert!(error.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_missing_image_cannot_take_the_old_container_down_even_on_retry() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let app = deploy_from_image(
+            &store,
+            &docker,
+            &routes,
+            "blog",
+            "blog:v1",
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let original = routes.get(&app.id).unwrap();
+        docker.pull_failure = Some("manifest unknown".into());
+        for update in [
+            ApplicationUpdate {
+                image: Some("blog:v2".into()),
+                web_port: Some(8080),
+                ..Default::default()
+            },
+            ApplicationUpdate::default(),
+            ApplicationUpdate {
+                name: Some("writing".into()),
+                ..Default::default()
+            },
+        ] {
+            update_application(&store, &docker, &routes, &app.id, update)
+                .await
+                .unwrap_err();
+            let saved = get_application(&store, &app.id).await.unwrap();
+            assert_eq!(saved.status, STATUS_RUNNING);
+            assert_eq!(saved.image, "blog:v2");
+            assert!(saved.last_error.is_some());
+            assert_eq!(routes.get(&app.id).unwrap(), original);
+            assert_eq!(docker.apps.lock().unwrap()[0].image, "blog:v1");
+        }
+        change_env(&store, &docker, &app.id, "TITLE", Some("Writing"))
+            .await
+            .unwrap();
+        assert!(docker.apps.lock().unwrap()[0].env.is_empty());
+        docker.pull_failure = None;
+        let deployed = update_application(&store, &docker, &routes, &app.id, Default::default())
+            .await
+            .unwrap();
+        assert!(deployed.last_error.is_none());
+        let apps = docker.apps.lock().unwrap();
+        assert_eq!(apps[0].image, "blog:v2");
+        assert_eq!(apps[0].env, ["TITLE=Writing"]);
+    }
+
+    #[tokio::test]
+    async fn a_partly_replaced_project_stays_unrouted_on_an_early_retry_failure() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let pending = prepare_deploy_from_compose(
+            &store,
+            "blog",
+            "services:\n  web: {image: blog}\n  db: {image: db}",
+            Some("web"),
+            Some(80),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let app = finish_deploy(&store, &docker, &routes, pending)
+            .await
+            .unwrap();
+        let previous = RunningWorkload::inspect(&store, &docker, &routes, &app).await;
+        assert!(previous.is_some());
+        let db = compose_app::container_name(&project_name_for(&app.id), "db");
+        *docker.instances.lock().unwrap().get_mut(&db).unwrap() += 1;
+        record_failure(
+            &store,
+            &docker,
+            &routes,
+            &app,
+            previous,
+            Some(ErrorReport::plain("partial replacement")),
+        )
+        .await;
+        assert!(routes.get(&app.id).is_none());
+        docker.compose_failure = Some("manifest unknown".into());
+        update_application(&store, &docker, &routes, &app.id, Default::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            get_application(&store, &app.id).await.unwrap().status,
+            STATUS_FAILED
+        );
+        assert!(routes.get(&app.id).is_none());
+    }
+
+    #[tokio::test]
     async fn a_restart_that_pulls_replaces_a_single_container() {
         let store = initialized_store().await;
         let docker = FakeDocker::new();
@@ -4775,6 +5317,7 @@ services:
         let app = finish_deploy(&store, &docker, &routes, pending)
             .await
             .unwrap();
+        docker.images.lock().unwrap().remove("nginx:alpine");
         docker
             .registry
             .lock()
