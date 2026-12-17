@@ -230,7 +230,7 @@ pub trait DockerRuntime: Send + Sync {
         &self,
         network: AppNetwork<'_>,
     ) -> Result<std::net::IpAddr, DockerError>;
-    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError>;
+    async fn image_nonroot(&self, image: &str, pull_missing: bool) -> Result<bool, DockerError>;
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError>;
     async fn ensure_private_network(&self, name: &str) -> Result<(), DockerError>;
     /// Reconciles only Platform private networks. Never starts a container.
@@ -816,9 +816,8 @@ impl DockerRuntime for CliDocker {
         network.gateway(|args| docker_output(args))
     }
 
-    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
-        let step = format!("failed to inspect the user of image '{image}'");
-        let inspect = || {
+    async fn image_nonroot(&self, image: &str, pull_missing: bool) -> Result<bool, DockerError> {
+        inspect_image_user(self, image, pull_missing, || {
             docker_output([
                 "image",
                 "inspect",
@@ -826,20 +825,8 @@ impl DockerRuntime for CliDocker {
                 r#"{{with index .Config "User"}}{{.}}{{end}}"#,
                 image,
             ])
-            .map_err(|error| DockerError::spawn(&step, error))
-        };
-        let mut result = inspect()?;
-        if !result.status.success()
-            && !built_on_host(image)
-            && String::from_utf8_lossy(&result.stderr).contains("No such image")
-        {
-            self.pull_image(image).await?;
-            result = inspect()?;
-        }
-        if !result.status.success() {
-            return Err(DockerError::refused(step, &result));
-        }
-        Ok(nonroot_user(&String::from_utf8_lossy(&result.stdout)))
+        })
+        .await
     }
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
@@ -1027,7 +1014,7 @@ impl DockerRuntime for CliDocker {
             .labels
             .iter()
             .any(|(key, value)| key == "sf.source" && value == "git")
-            || self.image_nonroot(&config.image).await?;
+            || self.image_nonroot(&config.image, true).await?;
         config.run(nonroot, docker_command_output)
     }
 
@@ -1482,6 +1469,31 @@ fn already_exists(create: &std::process::Output) -> bool {
 fn created_meanwhile(name: &str, create: &std::process::Output) -> bool {
     already_exists(create)
         && docker_output(["network", "inspect", name]).is_ok_and(|output| output.status.success())
+}
+
+async fn inspect_image_user(
+    docker: &impl DockerRuntime,
+    image: &str,
+    pull_missing: bool,
+    inspect: impl Fn() -> std::io::Result<std::process::Output>,
+) -> Result<bool, DockerError> {
+    let step = format!("failed to inspect the user of image '{image}'");
+    let inspect = || inspect().map_err(|error| DockerError::spawn(&step, error));
+    let mut result = inspect()?;
+    if !result.status.success() && String::from_utf8_lossy(&result.stderr).contains("No such image")
+    {
+        if !pull_missing || crate::deployments::immutable_image(image) {
+            return Ok(false);
+        }
+        if !built_on_host(image) {
+            docker.pull_image(image).await?;
+            result = inspect()?;
+        }
+    }
+    if !result.status.success() {
+        return Err(DockerError::refused(step, &result));
+    }
+    Ok(nonroot_user(&String::from_utf8_lossy(&result.stdout)))
 }
 
 pub(crate) fn nonroot_user(user: &str) -> bool {
@@ -2434,7 +2446,7 @@ impl DockerRuntime for FakeDocker {
             .unwrap_or([172, 18, 0, 1].into()))
     }
 
-    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
+    async fn image_nonroot(&self, image: &str, _pull_missing: bool) -> Result<bool, DockerError> {
         Ok(self
             .image_users
             .get(image)
@@ -2930,8 +2942,8 @@ where
         (**self).network_gateway(network).await
     }
 
-    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
-        (**self).image_nonroot(image).await
+    async fn image_nonroot(&self, image: &str, pull_missing: bool) -> Result<bool, DockerError> {
+        (**self).image_nonroot(image, pull_missing).await
     }
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
@@ -3433,6 +3445,26 @@ mod tests {
         // Not JSON, or JSON without a name: nothing to read.
         assert!(parse_stats_line("not json").is_none());
         assert!(parse_stats_line(r#"{"CPUPerc":"1%"}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn inspecting_missing_pinned_or_immutable_images_never_pulls() {
+        use std::os::unix::process::ExitStatusExt;
+        let docker = FakeDocker::new();
+        let id = fake_source_id("app");
+        for (image, pull_missing) in [("app:stable", false), (id.as_str(), true)] {
+            let nonroot = inspect_image_user(&docker, image, pull_missing, || {
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: vec![],
+                    stderr: b"No such image".to_vec(),
+                })
+            })
+            .await
+            .unwrap();
+            assert!(!nonroot);
+        }
+        assert!(docker.pulled.lock().unwrap().is_empty());
     }
 
     #[test]
