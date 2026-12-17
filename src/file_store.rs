@@ -793,15 +793,18 @@ fn open_db(path: &Path, read_only: bool) -> Result<Connection, StoreError> {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX
     } else {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .and_then(|file| file.set_permissions(std::fs::Permissions::from_mode(FILE_MODE)))
+            .map_err(|e| StoreError::Io(path.to_path_buf(), e.to_string()))?;
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let conn = Connection::open_with_flags(path, flags).map_err(|e| db_error(path, e))?;
-    if !read_only {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
-            .map_err(|e| StoreError::Io(path.to_path_buf(), e.to_string()))?;
-    }
     conn.execute_batch(
         "PRAGMA journal_mode = DELETE;
          PRAGMA synchronous = FULL;
@@ -1474,7 +1477,12 @@ mod tests {
         }
 
         assert_eq!(mode(&dir.path()), DIR_MODE);
-        assert_eq!(mode(&dir.path().join(DB_FILE)), FILE_MODE);
+        let db = dir.path().join(DB_FILE);
+        assert_eq!(mode(&db), FILE_MODE);
+        drop(store);
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _store = FileStateStore::open(dir.path()).unwrap();
+        assert_eq!(mode(&db), FILE_MODE);
         let app_dir = dir.path().join(APPLICATIONS_DIR).join("k3n8qz4v2x1p");
         assert_eq!(mode(&app_dir), DIR_MODE);
         for file in std::fs::read_dir(&app_dir).unwrap().flatten() {

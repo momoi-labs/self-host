@@ -35,6 +35,39 @@ struct Cli {
     command: Option<Command>,
 }
 
+#[derive(Parser)]
+struct ProxyTrust {
+    #[arg(
+        long,
+        env = "SELF_HOST_TRUST_CLOUDFLARE",
+        help = "Trust CF-Connecting-IP from Cloudflare networks"
+    )]
+    trust_cloudflare: bool,
+    #[arg(
+        long,
+        env = "SELF_HOST_TRUSTED_PROXY_CIDRS",
+        value_delimiter = ',',
+        value_name = "CIDR,...",
+        help = "Trust CF-Connecting-IP from these proxy networks"
+    )]
+    trusted_proxy_cidrs: Vec<self_host::proxy::ProxyCidr>,
+}
+
+impl ProxyTrust {
+    fn ranges(mut self) -> Vec<self_host::proxy::ProxyCidr> {
+        if self.trust_cloudflare {
+            self.trusted_proxy_cidrs
+                .extend(self_host::proxy::ProxyCidr::cloudflare());
+        }
+        self.trusted_proxy_cidrs
+    }
+}
+
+struct ProxyOptions {
+    mode: self_host::ConsoleMode,
+    trust: ProxyTrust,
+}
+
 #[derive(Subcommand)]
 enum Command {
     #[cfg(target_os = "macos")]
@@ -114,6 +147,8 @@ enum Command {
     },
     /// Start the platform daemon
     Serve {
+        #[command(flatten)]
+        trust: ProxyTrust,
         /// How often the daemon samples Docker and folds its own counters,
         /// as `10s`, `1m` or `2h` (default: 10s)
         #[arg(long, value_parser = self_host::metrics::parse_duration, default_value = "10s")]
@@ -579,6 +614,7 @@ async fn main() {
             }
         }
         Some(Command::Serve {
+            trust,
             monitoring_collect_interval,
             monitoring_max_age,
             no_dns,
@@ -601,7 +637,10 @@ async fn main() {
                     run_server(
                         window,
                         no_dns,
-                        console_mode,
+                        ProxyOptions {
+                            mode: console_mode,
+                            trust,
+                        },
                         (audit_events_max_age, timeouts),
                         port,
                     )
@@ -617,7 +656,10 @@ async fn main() {
             run_server(
                 self_host::metrics::Window::default(),
                 false,
-                self_host::ConsoleMode::Default,
+                ProxyOptions {
+                    mode: self_host::ConsoleMode::Default,
+                    trust: ProxyTrust::parse_from(["self-host"]),
+                },
                 (None, Default::default()),
                 None,
             )
@@ -2106,7 +2148,7 @@ fn console_mode_from_flags(no_console: bool, tailnet_console: bool) -> self_host
 async fn run_server(
     window: self_host::metrics::Window,
     no_dns: bool,
-    console_mode: self_host::ConsoleMode,
+    proxy: ProxyOptions,
     flags: (
         Option<std::time::Duration>,
         self_host::settings::SourceTimeoutFlags,
@@ -2130,7 +2172,7 @@ async fn run_server(
             run_api_server(
                 metrics.clone(),
                 Arc::new(self_host::dns_records::UnservedZone),
-                console_mode,
+                proxy,
                 flags,
                 port,
             )
@@ -2144,7 +2186,7 @@ async fn run_server(
                 result?;
                 anyhow::bail!("DNS server stopped unexpectedly");
             }
-            () = run_api_server(metrics.clone(), Arc::new(zone), console_mode, flags, port) => Ok::<(), anyhow::Error>(()),
+            () = run_api_server(metrics.clone(), Arc::new(zone), proxy, flags, port) => Ok::<(), anyhow::Error>(()),
         }
     }
     .await;
@@ -2202,13 +2244,14 @@ async fn prepare_tailnet_console() -> anyhow::Result<PreloadedTailnet> {
 async fn run_api_server(
     metrics: self_host::metrics::Metrics,
     zone: Arc<dyn self_host::dns_records::Zone>,
-    console_mode: self_host::ConsoleMode,
+    proxy: ProxyOptions,
     flags: (
         Option<std::time::Duration>,
         self_host::settings::SourceTimeoutFlags,
     ),
     port: Option<u16>,
 ) {
+    let console_mode = proxy.mode;
     let (api_key, listen_addr) = resolve_server_config(port).await;
 
     // The state comes first, and from files. The console, the configuration
@@ -2353,7 +2396,7 @@ async fn run_api_server(
         }
         let proxy = serve_proxy(
             dns_suffix,
-            console_mode,
+            proxy,
             preloaded_tailnet,
             app.clone(),
             table,
@@ -2395,7 +2438,7 @@ async fn run_api_server(
 /// listener instead of one per Host.
 async fn serve_proxy(
     dns_suffix: String,
-    console_mode: self_host::ConsoleMode,
+    proxy: ProxyOptions,
     preloaded_tailnet: Option<PreloadedTailnet>,
     admin_router: axum::Router,
     table: self_host::proxy::RouteTable,
@@ -2418,7 +2461,7 @@ async fn serve_proxy(
             .context("invalid SELF_HOST_PROXY_BIND_IP")?,
         https_port: env_port("SELF_HOST_PROXY_HTTPS_PORT", 443),
         http_port: env_port("SELF_HOST_PROXY_HTTP_PORT", 80),
-        console_hostname: matches!(console_mode, self_host::ConsoleMode::Default)
+        console_hostname: matches!(proxy.mode, self_host::ConsoleMode::Default)
             .then(|| format!("console.{dns_suffix}")),
     };
     let ports = format!("{} and {}", config.https_port, config.http_port);
@@ -2426,6 +2469,7 @@ async fn serve_proxy(
     let mut bound = self_host::proxy::bind(config, admin_router, table, metrics)
         .await
         .with_context(|| format!("cannot serve Consumer traffic on {ports}. {}", bind_hint()))?
+        .with_trusted_proxies(proxy.trust.ranges())
         .with_certificate_resolver(certificates.resolver())
         .with_challenge_router(certificates.challenge_router());
 
@@ -2440,12 +2484,10 @@ async fn serve_proxy(
 
     let tailnet_renewal = match tailnet_name {
         Some(name) => {
-            bound = bound
-                .with_tailnet(
-                    name.clone(),
-                    std::sync::Arc::new(self_host::tailnet::WhoIs::default()),
-                )
-                .with_tailnet_peer_check(console_mode != self_host::ConsoleMode::Default);
+            bound = bound.with_tailnet(
+                name.clone(),
+                std::sync::Arc::new(self_host::tailnet::WhoIs::default()),
+            );
             let certificates = certificates.clone();
             Some(tokio::spawn(async move {
                 let mut interval =
@@ -2781,6 +2823,43 @@ mod tests {
             panic!("expected serve");
         };
         assert!(no_dns);
+    }
+
+    #[test]
+    fn proxy_trust_is_opt_in_and_accepts_custom_networks() {
+        let Some(Command::Serve { trust, .. }) =
+            Cli::try_parse_from(["self-host", "serve"]).unwrap().command
+        else {
+            panic!()
+        };
+        assert!(!trust.trust_cloudflare);
+        assert!(trust.ranges().is_empty());
+        let Some(Command::Serve { trust, .. }) = Cli::try_parse_from([
+            "self-host",
+            "serve",
+            "--trust-cloudflare",
+            "--trusted-proxy-cidrs",
+            "10.0.0.1/32,fd00::/8",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!()
+        };
+        assert!(trust.trust_cloudflare);
+        assert_eq!(
+            trust.ranges().len(),
+            2 + self_host::proxy::ProxyCidr::cloudflare().count()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "self-host",
+                "serve",
+                "--trusted-proxy-cidrs",
+                "192.0.2.1/33"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

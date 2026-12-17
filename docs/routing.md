@@ -93,6 +93,24 @@ with `rewrite_host` on `PUT /apps/id/{id}/routes`: `true` or `false` pins its
 choice, and `null` follows the setting again. An omitted field keeps the
 current choice, and a redeploy keeps it too.
 
+## Client addresses
+
+The proxy replaces `X-Real-IP` and `X-Forwarded-For` with the address of the
+connecting peer. If another proxy sits in front of the Host, trust only peers
+that overwrite `CF-Connecting-IP` with the client address.
+
+- `self-host serve --trust-cloudflare` trusts the built-in Cloudflare
+  [IPv4](https://www.cloudflare.com/ips-v4) and
+  [IPv6](https://www.cloudflare.com/ips-v6) ranges. The default is off.
+  Set `SELF_HOST_TRUST_CLOUDFLARE=true` for the same effect.
+- `--trusted-proxy-cidrs 192.0.2.4/32,2001:db8::4/128` adds specific networks.
+  `SELF_HOST_TRUSTED_PROXY_CIDRS` takes the same comma-separated list.
+
+A trusted peer can supply one IP address in `CF-Connecting-IP`. A missing,
+invalid or repeated value falls back to the peer address. The proxy removes
+`CF-Connecting-IP`, `True-Client-IP` and `Forwarded` before forwarding the
+request. Console and setup access checks always use the connecting peer.
+
 ## External upstreams
 
 An External Application forwards to a service on the LAN instead of a

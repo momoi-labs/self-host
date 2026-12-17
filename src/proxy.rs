@@ -32,6 +32,8 @@ use tower::ServiceExt;
 use crate::routes::{RouteError, is_challenge_path, matches_path};
 use crate::store::{RedirectRule, RouteRule};
 
+mod identity;
+pub use identity::ProxyCidr;
 mod upstream;
 pub use upstream::{
     Fingerprint, Scheme, Upstream, fingerprint_of, format_fingerprint, parse_fingerprint,
@@ -64,6 +66,7 @@ struct ConnectionLimits {
     /// always closes its pooled connection first and never sends a request
     /// into one we are closing.
     idle: Duration,
+    header_read: Duration,
     tls_handshake: Duration,
     h2_keep_alive_interval: Duration,
     h2_keep_alive_timeout: Duration,
@@ -76,6 +79,7 @@ impl Default for ConnectionLimits {
     fn default() -> Self {
         Self {
             idle: Duration::from_secs(960),
+            header_read: Duration::from_secs(15),
             tls_handshake: Duration::from_secs(10),
             h2_keep_alive_interval: Duration::from_secs(30),
             h2_keep_alive_timeout: Duration::from_secs(20),
@@ -490,7 +494,7 @@ struct Context {
     console_hostname: Option<String>,
     legacy_console_hostname: Option<String>,
     tailnet: Option<(String, Arc<dyn crate::tailnet::NodeLookup>)>,
-    require_tailnet_peer: bool,
+    trusted_proxies: Vec<ProxyCidr>,
     admin_router: Router,
     challenge_router: Router,
     table: RouteTable,
@@ -547,7 +551,7 @@ pub async fn bind(
                 .and_then(crate::routes::legacy_console_hostname),
             console_hostname: config.console_hostname,
             tailnet: None,
-            require_tailnet_peer: false,
+            trusted_proxies: vec![],
             admin_router,
             challenge_router: Router::new(),
             table,
@@ -593,13 +597,10 @@ impl Bound {
         self
     }
 
-    /// Refuses requests to the tailnet hostname when the peer IP does not
-    /// belong to a node on the tailnet, so a public listener cannot expose the
-    /// tailnet console to off-tailnet callers spoofing the `Host` header.
-    pub fn with_tailnet_peer_check(mut self, required: bool) -> Self {
+    pub fn with_trusted_proxies(mut self, ranges: Vec<ProxyCidr>) -> Self {
         Arc::get_mut(&mut self.ctx)
             .expect("listeners have not started")
-            .require_tailnet_peer = required;
+            .trusted_proxies = ranges;
         self
     }
 
@@ -681,12 +682,10 @@ async fn serve_https(
             // Upgrades stay available on the HTTP/1.1 side, which is where a
             // browser opens a WebSocket anyway.
             let mut builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-            // hyper runs this timer while it waits for the next request too,
-            // so it must not be shorter than the idle deadline.
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(limits.idle);
+                .header_read_timeout(limits.header_read);
             builder
                 .http2()
                 .timer(TokioTimer::new())
@@ -754,7 +753,11 @@ async fn serve_http(
                         && requested_by_ip(&req)
                         && let Some(setup_router) = setup_router.as_ref()
                     {
-                        serve_router(setup_router, req).await
+                        if identity::setup_peer(peer.ip()) {
+                            serve_router(setup_router, req).await
+                        } else {
+                            not_found()
+                        }
                     } else {
                         redirect_to_https(&req)
                     };
@@ -772,7 +775,7 @@ async fn serve_http(
             });
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(limits.idle)
+                .header_read_timeout(limits.header_read)
                 .serve_connection(io, service);
             tokio::pin!(conn);
             let result = tokio::select! {
@@ -883,17 +886,11 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> R
     // The admin router applies `logging::http_request_middleware` itself so
     // console and tailnet traffic is logged once with the same correlation
     // headers as direct loopback API requests.
-    if ctx.console_hostname.as_deref() == Some(host.as_str())
-        || ctx.legacy_console_hostname.as_deref() == Some(host.as_str())
-    {
-        return serve_router(&ctx.admin_router, req).await;
-    }
-
     if let Some((name, nodes)) = &ctx.tailnet
         && host == *name
     {
         let canonical_peer = peer_ip.to_canonical();
-        if ctx.require_tailnet_peer && nodes.node_of(canonical_peer).await.is_none() {
+        if nodes.node_of(canonical_peer).await.is_none() {
             return crate::logging::finish_response(
                 not_found(),
                 started,
@@ -910,6 +907,12 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> R
             peer: canonical_peer,
             nodes: nodes.clone(),
         });
+        return serve_router(&ctx.admin_router, req).await;
+    }
+
+    if ctx.console_hostname.as_deref() == Some(host.as_str())
+        || ctx.legacy_console_hostname.as_deref() == Some(host.as_str())
+    {
         return serve_router(&ctx.admin_router, req).await;
     }
 
@@ -939,8 +942,7 @@ async fn handle(req: Request<Incoming>, ctx: Arc<Context>, peer_ip: IpAddr) -> R
                     ..
                 },
             ) => {
-                let response =
-                    proxy_to(&ctx.clients, req, &host, &target, peer_ip, &route, &trace).await;
+                let response = proxy_to(&ctx, req, &host, &target, peer_ip, &route, &trace).await;
                 // A `5xx` counts whichever side produced it: the Consumer asked
                 // for an Application and did not get one.
                 ctx.metrics
@@ -994,10 +996,12 @@ const FORWARDED_IDENTITY: &[&str] = &[
     "x-forwarded-host",
     "x-real-ip",
     "x-forwarded-prefix",
+    "cf-connecting-ip",
+    "true-client-ip",
 ];
 
 async fn proxy_to(
-    clients: &upstream::Clients,
+    ctx: &Context,
     mut req: Request<Incoming>,
     host: &str,
     target: &Upstream,
@@ -1022,6 +1026,7 @@ async fn proxy_to(
         parts.headers.remove(header::CONNECTION);
         parts.headers.remove(header::UPGRADE);
     }
+    let client_ip = identity::client_ip(peer_ip, &ctx.trusted_proxies, &parts.headers);
     for name in FORWARDED_IDENTITY {
         parts.headers.remove(*name);
     }
@@ -1031,9 +1036,9 @@ async fn proxy_to(
     if let Ok(value) = HeaderValue::from_str(host) {
         parts.headers.insert("x-forwarded-host", value);
     }
-    if let Ok(value) = HeaderValue::from_str(&peer_ip.to_string()) {
-        parts.headers.insert("x-forwarded-for", value);
-    }
+    let value = HeaderValue::from_str(&client_ip.to_string()).expect("IP address is ASCII");
+    parts.headers.insert("x-real-ip", value.clone());
+    parts.headers.insert("x-forwarded-for", value);
     crate::logging::set_traceparent_header(&mut parts.headers, trace);
 
     // An HTTP/2 request carries its Hostname as `:authority` and has no
@@ -1083,7 +1088,7 @@ async fn proxy_to(
 
     let outgoing = Request::from_parts(parts, body.map_err(BoxError::from).boxed_unsync());
 
-    let mut backend_response = match clients.request(target, outgoing).await {
+    let mut backend_response = match ctx.clients.request(target, outgoing).await {
         Ok(response) => response,
         Err(error) => {
             tracing::warn!(%target, "proxy request failed: {}", upstream::chain(&error));
@@ -1526,6 +1531,10 @@ mod integration {
                 for name in [
                     "host",
                     "x-custom",
+                    "x-real-ip",
+                    "cf-connecting-ip",
+                    "true-client-ip",
+                    "forwarded",
                     "x-forwarded-for",
                     "x-forwarded-proto",
                     "x-forwarded-host",
@@ -1608,6 +1617,21 @@ mod integration {
         rustls::pki_types::CertificateDer<'static>,
         crate::metrics::Metrics,
     ) {
+        spawn_proxy_configured(admin_router, table, challenge_router, limits, vec![]).await
+    }
+
+    async fn spawn_proxy_configured(
+        admin_router: Router,
+        table: RouteTable,
+        challenge_router: Router,
+        limits: ConnectionLimits,
+        trusted: Vec<ProxyCidr>,
+    ) -> (
+        SocketAddr,
+        SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+        crate::metrics::Metrics,
+    ) {
         let dir = std::env::temp_dir().join(format!(
             "self-host-proxy-test-{}-{}",
             std::process::id(),
@@ -1635,6 +1659,7 @@ mod integration {
         .unwrap();
         let bound = bound
             .with_challenge_router(challenge_router)
+            .with_trusted_proxies(trusted)
             .with_connection_limits(limits);
         let (https_addr, http_addr) = (bound.https_addr, bound.http_addr);
         tokio::spawn(bound.run());
@@ -1769,6 +1794,10 @@ mod integration {
                 ("x-custom", "kept"),
                 // A client claiming to be someone else is not believed.
                 ("x-forwarded-for", "1.2.3.4"),
+                ("x-real-ip", "1.2.3.4"),
+                ("cf-connecting-ip", "1.2.3.4"),
+                ("true-client-ip", "1.2.3.4"),
+                ("forwarded", "for=1.2.3.4"),
                 ("x-forwarded-proto", "http"),
             ],
             vec![],
@@ -1781,7 +1810,61 @@ mod integration {
         assert!(body.contains("x-forwarded-proto=https"), "{body}");
         assert!(!body.contains("1.2.3.4"), "{body}");
         assert!(body.contains("x-forwarded-for=127.0.0.1"), "{body}");
+        assert!(body.contains("x-real-ip=127.0.0.1"), "{body}");
         assert!(body.contains("x-forwarded-host=blog.home.lan"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_trusted_proxy_supplies_only_one_valid_client_ip() {
+        let table = RouteTable::new();
+        table.publish(
+            "abc",
+            &["blog.home.lan".into()],
+            Some(spawn_backend().await),
+        );
+        let (https, _, cert, _) = spawn_proxy_configured(
+            Router::new(),
+            table,
+            Router::new(),
+            ConnectionLimits::default(),
+            vec!["127.0.0.1/32".parse().unwrap()],
+        )
+        .await;
+        for (values, expected) in [
+            (vec!["192.0.2.5"], "192.0.2.5"),
+            (vec!["2001:db8::5"], "2001:db8::5"),
+            (vec![], "127.0.0.1"),
+            (vec!["invalid"], "127.0.0.1"),
+            (vec!["192.0.2.5, 192.0.2.6"], "127.0.0.1"),
+            (vec!["192.0.2.5", "192.0.2.6"], "127.0.0.1"),
+        ] {
+            let mut headers = vec![
+                ("true-client-ip", "1.2.3.4"),
+                ("x-real-ip", "1.2.3.4"),
+                ("x-forwarded-for", "1.2.3.4"),
+            ];
+            headers.extend(values.into_iter().map(|value| ("cf-connecting-ip", value)));
+            let (status, _, body) = request(
+                https,
+                client_config(cert.clone()),
+                "blog.home.lan",
+                "/reflect",
+                &headers,
+                vec![],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let body = String::from_utf8(body).unwrap();
+            assert!(body.contains(&format!("x-real-ip={expected}\n")), "{body}");
+            assert!(
+                body.contains(&format!("x-forwarded-for={expected}\n")),
+                "{body}"
+            );
+            assert!(
+                !body.contains("cf-connecting-ip") && !body.contains("1.2.3.4"),
+                "{body}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2701,6 +2784,7 @@ mod integration {
     fn short_limits() -> ConnectionLimits {
         ConnectionLimits {
             idle: IDLE,
+            header_read: IDLE,
             tls_handshake: Duration::from_millis(300),
             // Pings every 100 ms, so the HTTP/2 client stays responsive and
             // only the idle deadline can close it.
@@ -2788,6 +2872,25 @@ mod integration {
             let _ = conn.await;
         });
         (sender, task)
+    }
+
+    #[tokio::test]
+    async fn incomplete_headers_time_out_before_the_idle_deadline() {
+        let mut limits = ConnectionLimits::default();
+        assert_eq!(limits.header_read, Duration::from_secs(15));
+        assert_eq!(limits.idle, Duration::from_secs(960));
+        limits.header_read = Duration::from_millis(100);
+        let (https, http, cert, _) =
+            spawn_proxy_with_limits(Router::new(), RouteTable::new(), Router::new(), limits).await;
+        async fn partial(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+            stream.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
+            let mut response = vec![];
+            let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+                .await
+                .expect("incomplete request stayed open");
+        }
+        partial(TcpStream::connect(http).await.unwrap()).await;
+        partial(tls_connect(https, client_config(cert)).await).await;
     }
 
     #[tokio::test]
@@ -3409,9 +3512,14 @@ mod integration {
         let backend = spawn_backend().await;
         let admin = || Router::new().route("/console", axum::routing::get(|| async { "console" }));
 
-        for (allowed_peer, expected_tailnet_status) in [
-            (Some("127.0.0.1".parse().unwrap()), StatusCode::OK),
-            (None, StatusCode::NOT_FOUND),
+        for (mode, allowed_peer, expected_tailnet_status) in [
+            (
+                crate::ConsoleMode::Default,
+                Some("127.0.0.1".parse().unwrap()),
+                StatusCode::OK,
+            ),
+            (crate::ConsoleMode::Default, None, StatusCode::NOT_FOUND),
+            (crate::ConsoleMode::TailnetOnly, None, StatusCode::NOT_FOUND),
         ] {
             let dir = std::env::temp_dir().join(format!(
                 "self-host-proxy-tailnet-console-{}-{}",
@@ -3431,7 +3539,8 @@ mod integration {
                     bind_ip: "127.0.0.1".parse().unwrap(),
                     https_port: 0,
                     http_port: 0,
-                    console_hostname: None,
+                    console_hostname: (mode == crate::ConsoleMode::Default)
+                        .then(|| "console.home.lan".into()),
                 },
                 admin(),
                 table,
@@ -3442,8 +3551,7 @@ mod integration {
             .with_tailnet(
                 "cloud-server.tail1.ts.net".into(),
                 Arc::new(StaticTailnetNodes(allowed_peer)),
-            )
-            .with_tailnet_peer_check(true);
+            );
             let https_addr = bound.https_addr;
             tokio::spawn(bound.run());
 
@@ -3470,7 +3578,14 @@ mod integration {
                 Vec::new(),
             )
             .await;
-            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(
+                status,
+                if mode == crate::ConsoleMode::Default {
+                    StatusCode::OK
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            );
 
             // Published Applications remain reachable regardless of tailnet membership.
             let (status, _, body) = request(
