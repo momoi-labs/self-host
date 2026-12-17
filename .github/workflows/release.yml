@@ -53,7 +53,7 @@ jobs:
           all='[
             {"os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
             {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
-            {"os": "macos-15-intel", "target": "x86_64-apple-darwin"},
+            {"os": ["self-hosted", "macOS", "ARM64"], "target": "x86_64-apple-darwin"},
             {"os": "macos-latest", "target": "aarch64-apple-darwin"}
           ]'
           if [[ "$TARGETS" == all ]]; then
@@ -103,12 +103,16 @@ jobs:
             echo "This tag predates parallel artifact packaging. Re-run its original release run instead."
             exit 1
           fi
+          if [[ "$RUNNER_OS" == macOS ]] && ! grep -qF 'exec arch -x86_64' scripts/release-s6.sh; then
+            echo "This tag predates Intel builds on Apple Silicon. Re-run its original release run instead."
+            exit 1
+          fi
           node scripts/release-version.mjs check "${VERSION#v}"
 
       - run: npm ci && npm run build
         working-directory: console
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           toolchain: stable
           target: ${{ matrix.target }}
