@@ -9,7 +9,9 @@ to accept `CF-Connecting-IP` from known proxies. On deploy, the Platform sets
 
 New deployments of non-root images drop all capabilities and block privilege
 gains. Upgrading the Platform leaves running containers alone. Single-image
-deployments now pass Variables through a private temporary file.
+deployments keep Variable values out of command arguments. Docker reads
+single-line values from a private file and inherits multiline values from
+its process environment.
 
 The proxy limits header reads to 15 seconds. The Tailscale console checks
 node membership in every mode, and public peers cannot open HTTP setup by IP.

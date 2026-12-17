@@ -197,9 +197,10 @@ the file, then switch with `{"variable_delivery": "referenced"}` in
 `PUT /apps/id/{id}`. The rendered project changes, so the switch redeploys
 the Application.
 
-For single-image Applications, Docker reads Variables from a temporary
-file that only the Platform account can read. Each value must fit on one
-line. The Platform removes the file when `docker run` finishes.
+For single-image Applications, Docker reads single-line Variables from a
+private file under `state/env-files/`. The Platform removes the file when
+`docker run` finishes. Docker inherits multiline values from its process
+environment. Only their names appear on the command line.
 
 ## Supported service keys
 

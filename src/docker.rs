@@ -1028,7 +1028,7 @@ impl DockerRuntime for CliDocker {
             .iter()
             .any(|(key, value)| key == "sf.source" && value == "git")
             || self.image_nonroot(&config.image).await?;
-        config.run(nonroot, |args| docker_output(args))
+        config.run(nonroot, docker_command_output)
     }
 
     async fn remove_container(&self, name: &str) -> Result<(), DockerError> {
@@ -1521,11 +1521,27 @@ impl Drop for TemporaryFiles {
 }
 
 impl TemporaryFiles {
-    fn env_file(&mut self, env: &[String]) -> std::io::Result<std::path::PathBuf> {
+    fn env_file(
+        &mut self,
+        env: &[String],
+        command: &mut std::process::Command,
+    ) -> std::io::Result<std::path::PathBuf> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-        let path = std::env::temp_dir().join(format!("sf-env-{}", uuid::Uuid::new_v4()));
+        let directory = crate::file_store::state_dir().join("env-files");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let metadata = directory.symlink_metadata()?;
+        if !metadata.is_dir() || metadata.permissions().mode() & 0o7777 != 0o700 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Docker environment directory must have mode 0700",
+            ));
+        }
+        let path = directory.join(format!("sf-env-{}", uuid::Uuid::new_v4()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1533,17 +1549,25 @@ impl TemporaryFiles {
             .open(&path)?;
         self.files.push(path.clone());
         for entry in env {
-            if entry.contains(['\n', '\r', '\0'])
-                || entry.split_once('=').is_none_or(|(key, _)| {
-                    key.is_empty() || key.starts_with('#') || key.contains(char::is_whitespace)
+            let (key, value) = entry
+                .split_once('=')
+                .filter(|(key, _)| {
+                    !key.is_empty()
+                        && !key.contains('#')
+                        && !key.contains(char::is_whitespace)
+                        && !entry.contains('\0')
                 })
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Docker env files require one KEY=VALUE per line",
-                ));
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid Docker environment entry",
+                    )
+                })?;
+            if value.contains(['\n', '\r']) {
+                command.arg("-e").arg(key).env(key, value);
+            } else {
+                writeln!(file, "{entry}")?;
             }
-            writeln!(file, "{entry}")?;
         }
         Ok(path)
     }
@@ -1553,7 +1577,7 @@ impl ApplicationContainer {
     fn run(
         &self,
         nonroot: bool,
-        mut docker: impl FnMut(&[String]) -> std::io::Result<std::process::Output>,
+        mut docker: impl FnMut(&mut std::process::Command) -> std::io::Result<std::process::Output>,
     ) -> Result<(), DockerError> {
         let mut args = vec![
             "run".to_string(),
@@ -1596,17 +1620,19 @@ impl ApplicationContainer {
             args.push(port.clone());
         }
 
+        let mut command = std::process::Command::new("docker");
+        command.args(args);
         let mut cleanup = TemporaryFiles::default();
         if !self.env.is_empty() {
-            let path = cleanup.env_file(&self.env).map_err(|error| {
+            let path = cleanup.env_file(&self.env, &mut command).map_err(|error| {
                 DockerError::spawn("failed to prepare the Application environment", error)
             })?;
-            args.extend(["--env-file".into(), path.to_string_lossy().into_owned()]);
+            command.arg("--env-file").arg(path);
         }
-        args.push(self.image.clone());
+        command.arg(&self.image);
 
-        let _ = docker(&["rm".into(), "-f".into(), self.name.clone()]);
-        let output = docker(&args);
+        let _ = docker(std::process::Command::new("docker").args(["rm", "-f", &self.name]));
+        let output = docker(&mut command);
         drop(cleanup);
         let output = output.map_err(|e| {
             DockerError::spawn(
@@ -1889,11 +1915,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    let output = off_the_executor(|| std::process::Command::new("docker").args(&args).output())?;
+    docker_command_output(std::process::Command::new("docker").args(args))
+}
+
+fn docker_command_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let output = off_the_executor(|| command.output())?;
     crate::command_log::record(
-        &args
-            .iter()
+        &command
+            .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
         &output,
@@ -3414,6 +3445,13 @@ mod tests {
         }
     }
 
+    fn command_args(command: &std::process::Command) -> Vec<&str> {
+        command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect()
+    }
+
     #[test]
     fn docker_run_keeps_secrets_in_a_private_file_until_the_command_finishes() {
         use std::os::unix::process::ExitStatusExt;
@@ -3428,45 +3466,114 @@ mod tests {
         };
         for (nonroot, status) in [(true, 0), (false, 1)] {
             let mut path = None;
-            let result = app.run(nonroot, |args| {
-                if args[0] == "run" {
-                    assert!(
-                        !args
-                            .iter()
-                            .any(|arg| arg == "-e" || arg == "--env" || arg.contains("synthetic"))
-                    );
-                    assert_eq!(
-                        args.windows(2).any(|pair| pair == ["--cap-drop", "ALL"]),
-                        nonroot
-                    );
-                    assert_eq!(
-                        args.windows(2)
-                            .any(|pair| pair == ["--security-opt", "no-new-privileges:true"]),
-                        nonroot
-                    );
-                    let index = args.iter().position(|arg| arg == "--env-file").unwrap();
-                    let file = Path::new(&args[index + 1]);
-                    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-                    assert_eq!(
-                        std::fs::read_to_string(file).unwrap(),
-                        "TOKEN=synthetic value=2\nEMPTY=\n"
-                    );
-                    path = Some(file.to_owned());
-                }
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(status << 8),
-                    stdout: vec![],
-                    stderr: vec![],
-                })
-            });
+            let result =
+                app.run(nonroot, |command| {
+                    let args = command_args(command);
+                    assert_eq!(command.get_envs().count(), 0);
+                    if args[0] == "run" {
+                        assert!(!args.iter().any(|arg| *arg == "-e"
+                            || *arg == "--env"
+                            || arg.contains("synthetic")));
+                        assert_eq!(
+                            args.windows(2).any(|pair| pair == ["--cap-drop", "ALL"]),
+                            nonroot
+                        );
+                        assert_eq!(
+                            args.windows(2)
+                                .any(|pair| pair == ["--security-opt", "no-new-privileges:true"]),
+                            nonroot
+                        );
+                        let index = args.iter().position(|arg| *arg == "--env-file").unwrap();
+                        let file = Path::new(args[index + 1]);
+                        let parent = file.parent().unwrap();
+                        assert_eq!(parent, crate::file_store::state_dir().join("env-files"));
+                        assert_eq!(
+                            parent.metadata().unwrap().permissions().mode() & 0o7777,
+                            0o700
+                        );
+                        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                        assert_eq!(
+                            std::fs::read_to_string(file).unwrap(),
+                            "TOKEN=synthetic value=2\nEMPTY=\n"
+                        );
+                        path = Some(file.to_owned());
+                    }
+                    Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(status << 8),
+                        stdout: vec![],
+                        stderr: vec![],
+                    })
+                });
             assert_eq!(result.is_ok(), status == 0);
             assert!(!path.unwrap().exists());
         }
-        app.env = vec!["TOKEN=value\nOTHER=unwanted".into()];
-        assert!(
-            app.run(false, |_| panic!("must not remove the old container"))
-                .is_err()
-        );
+        for entry in [
+            "TOKEN=bad\0value",
+            "BAD\0KEY=value",
+            "=value",
+            "BAD KEY=x",
+            "BAD#KEY=x",
+            "NO_VALUE",
+        ] {
+            app.env = vec![entry.into()];
+            assert!(
+                app.run(false, |_| panic!("must not remove the old container"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn docker_run_inherits_multiline_values_by_name_only() {
+        use std::os::unix::process::ExitStatusExt;
+        let app = ApplicationContainer {
+            name: "test".into(),
+            network: "sf-app-test".into(),
+            additional_networks: vec![],
+            ports: vec![],
+            labels: vec![],
+            image: "example".into(),
+            env: vec![
+                "TOKEN=synthetic".into(),
+                "KEY=first\nOTHER=second".into(),
+                "JSON=one\rtwo".into(),
+            ],
+        };
+        let mut path = None;
+        app.run(false, |command| {
+            let args = command_args(command);
+            if args[0] == "run" {
+                assert!(args.windows(2).any(|pair| pair == ["-e", "KEY"]));
+                assert!(args.windows(2).any(|pair| pair == ["-e", "JSON"]));
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.contains(['=', '\r', '\n']) || arg.contains("synthetic"))
+                );
+                let env = command
+                    .get_envs()
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(env.len(), 2);
+                assert_eq!(
+                    env[std::ffi::OsStr::new("KEY")].unwrap(),
+                    "first\nOTHER=second"
+                );
+                assert_eq!(env[std::ffi::OsStr::new("JSON")].unwrap(), "one\rtwo");
+                let index = args.iter().position(|arg| *arg == "--env-file").unwrap();
+                let file = Path::new(args[index + 1]);
+                assert_eq!(std::fs::read_to_string(file).unwrap(), "TOKEN=synthetic\n");
+                path = Some(file.to_owned());
+            } else {
+                assert_eq!(command.get_envs().count(), 0);
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        })
+        .unwrap();
+        assert!(!path.unwrap().exists());
     }
 
     #[tokio::test]
