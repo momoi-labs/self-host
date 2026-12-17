@@ -711,6 +711,11 @@ async fn prepare_container(
 ) -> Result<ApplicationContainer, DeployError> {
     let plan = ensure_application_networks(store, docker, record).await?;
     let mut env = store.get_all_env(&record.id).await?;
+    if env.iter().any(|(key, _)| key.contains('=')) {
+        return Err(DeployError::Readiness(
+            "Variable names cannot contain '='".into(),
+        ));
+    }
     if !plan.internal_networks.contains(&plan.primary_network) {
         proxy_ip(docker, AppNetwork::Single(&plan.primary_network), &mut env).await?;
     }
@@ -3842,6 +3847,22 @@ mod tests {
                 .unwrap()
                 .answers_on("blog.home.lan")
         );
+    }
+
+    #[tokio::test]
+    async fn single_image_rejects_a_variable_name_with_an_equals_sign() {
+        let store = initialized_store().await;
+        let pending = prepare_deploy_from_image(&store, "blog", "nginx", None, Default::default())
+            .await
+            .unwrap();
+        store
+            .set_env(&pending.record.id, "BAD=KEY", "two\nlines")
+            .await
+            .unwrap();
+        assert!(matches!(
+            prepare_container(&store, &FakeDocker::new(), &pending.record).await,
+            Err(DeployError::Readiness(_))
+        ));
     }
 
     #[tokio::test]
