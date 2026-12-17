@@ -201,6 +201,8 @@ For single-image Applications, Docker reads single-line Variables from a
 private file under `state/env-files/`. The Platform removes the file when
 `docker run` finishes. Docker inherits multiline values from its process
 environment. Only their names appear on the command line.
+Multiline Variables cannot use names reserved for Docker or the Host, or
+names already set in the Platform's environment.
 
 ## Supported service keys
 
