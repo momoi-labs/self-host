@@ -32,6 +32,8 @@ use tower::ServiceExt;
 use crate::routes::{RouteError, is_challenge_path, matches_path};
 use crate::store::{RedirectRule, RouteRule};
 
+mod header_io;
+use header_io::HeaderIo;
 mod identity;
 pub use identity::ProxyCidr;
 mod upstream;
@@ -91,34 +93,60 @@ impl Default for ConnectionLimits {
 /// Counts the requests in flight on one connection, from arrival until the
 /// response body is done, and when the connection last went quiet.
 struct Activity {
-    state: Mutex<(usize, Instant)>,
+    state: Mutex<ConnectionState>,
     changed: Notify,
 }
 
+#[derive(Clone, Copy)]
+enum ConnectionState {
+    Idle(Instant),
+    ReadingHeaders(Instant),
+    Active(usize),
+}
+
 impl Activity {
-    fn new() -> Arc<Self> {
+    fn new(http1: bool) -> Arc<Self> {
+        let state = if http1 {
+            ConnectionState::ReadingHeaders(Instant::now())
+        } else {
+            ConnectionState::Idle(Instant::now())
+        };
         Arc::new(Self {
-            state: Mutex::new((0, Instant::now())),
+            state: Mutex::new(state),
             changed: Notify::new(),
         })
     }
 
+    fn received_bytes(&self) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, ConnectionState::Idle(_)) {
+            *state = ConnectionState::ReadingHeaders(Instant::now());
+            self.changed.notify_one();
+        }
+    }
+
     fn begin(self: &Arc<Self>) -> ActivityGuard {
-        self.state.lock().unwrap().0 += 1;
+        let mut state = self.state.lock().unwrap();
+        *state = match *state {
+            ConnectionState::Active(count) => ConnectionState::Active(count + 1),
+            _ => ConnectionState::Active(1),
+        };
         ActivityGuard(self.clone())
     }
 
-    /// Returns once no request has been in flight for `idle`.
-    async fn idle_for(&self, idle: Duration) {
+    async fn timeout(&self, limits: ConnectionLimits) -> ConnectionState {
         loop {
-            let (active, since) = *self.state.lock().unwrap();
-            if active > 0 {
-                self.changed.notified().await;
-                continue;
-            }
-            let deadline = since + idle;
+            let state = *self.state.lock().unwrap();
+            let deadline = match state {
+                ConnectionState::ReadingHeaders(since) => since + limits.header_read,
+                ConnectionState::Idle(since) => since + limits.idle,
+                ConnectionState::Active(_) => {
+                    self.changed.notified().await;
+                    continue;
+                }
+            };
             if Instant::now() >= deadline {
-                return;
+                return state;
             }
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {}
@@ -133,12 +161,13 @@ struct ActivityGuard(Arc<Activity>);
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
-        state.0 -= 1;
-        if state.0 == 0 {
-            state.1 = Instant::now();
+        if let ConnectionState::Active(count) = &mut *state {
+            *count -= 1;
+            if *count == 0 {
+                *state = ConnectionState::Idle(Instant::now());
+                self.0.changed.notify_one();
+            }
         }
-        drop(state);
-        self.0.changed.notify_one();
     }
 }
 
@@ -652,7 +681,6 @@ async fn serve_https(
             }
         };
         set_keepalive(&stream);
-        let activity = Activity::new();
         let acceptor = acceptor.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
@@ -668,7 +696,9 @@ async fn serve_https(
                         return;
                     }
                 };
-            let io = TokioIo::new(tls_stream);
+            let http1 = tls_stream.get_ref().1.alpn_protocol() != Some(b"h2");
+            let (stream, activity) = HeaderIo::new(tls_stream, http1);
+            let io = TokioIo::new(stream);
             let tracker = activity.clone();
             let service = hyper::service::service_fn(move |req| {
                 let ctx = ctx.clone();
@@ -685,7 +715,7 @@ async fn serve_https(
             builder
                 .http1()
                 .timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read);
+                .header_read_timeout(limits.idle);
             builder
                 .http2()
                 .timer(TokioTimer::new())
@@ -697,7 +727,10 @@ async fn serve_https(
             // an upgraded connection has already left `conn` by then.
             let result = tokio::select! {
                 result = conn.as_mut() => result,
-                () = activity.idle_for(limits.idle) => {
+                state = activity.timeout(limits) => {
+                    if matches!(state, ConnectionState::ReadingHeaders(_)) {
+                        return;
+                    }
                     conn.as_mut().graceful_shutdown();
                     conn.await
                 }
@@ -725,10 +758,10 @@ async fn serve_http(
             }
         };
         set_keepalive(&stream);
-        let activity = Activity::new();
         let setup_router = setup_router.clone();
         let challenge_router = challenge_router.clone();
         tokio::spawn(async move {
+            let (stream, activity) = HeaderIo::new(stream, true);
             let io = TokioIo::new(stream);
             let tracker = activity.clone();
             let service = hyper::service::service_fn(move |req: Request<Incoming>| {
@@ -775,12 +808,15 @@ async fn serve_http(
             });
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read)
+                .header_read_timeout(limits.idle)
                 .serve_connection(io, service);
             tokio::pin!(conn);
             let result = tokio::select! {
                 result = conn.as_mut() => result,
-                () = activity.idle_for(limits.idle) => {
+                state = activity.timeout(limits) => {
+                    if matches!(state, ConnectionState::ReadingHeaders(_)) {
+                        return;
+                    }
                     conn.as_mut().graceful_shutdown();
                     conn.await
                 }
@@ -2532,7 +2568,9 @@ mod integration {
                 None,
             )
             .unwrap();
-        let (addr, _, cert, _) = spawn_proxy(Router::new(), table).await;
+        let limits = short_limits();
+        let (addr, _, cert, _) =
+            spawn_proxy_with_limits(Router::new(), table, Router::new(), limits).await;
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls = tokio_rustls::TlsConnector::from(client_config(cert))
             .connect(ServerName::try_from("localhost").unwrap(), tcp)
@@ -2562,6 +2600,7 @@ mod integration {
                 .unwrap(),
             "first"
         );
+        tokio::time::sleep(limits.header_read * 2).await;
         chunks
             .send(Ok(hyper::body::Frame::data(Bytes::from_static(b"second"))))
             .await
@@ -2784,7 +2823,7 @@ mod integration {
     fn short_limits() -> ConnectionLimits {
         ConnectionLimits {
             idle: IDLE,
-            header_read: IDLE,
+            header_read: Duration::from_millis(100),
             tls_handshake: Duration::from_millis(300),
             // Pings every 100 ms, so the HTTP/2 client stays responsive and
             // only the idle deadline can close it.
@@ -2880,17 +2919,58 @@ mod integration {
         assert_eq!(limits.header_read, Duration::from_secs(15));
         assert_eq!(limits.idle, Duration::from_secs(960));
         limits.header_read = Duration::from_millis(100);
-        let (https, http, cert, _) =
-            spawn_proxy_with_limits(Router::new(), RouteTable::new(), Router::new(), limits).await;
-        async fn partial(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+        limits.idle = Duration::from_secs(3);
+        let (https, http, cert, _) = spawn_proxy_with_limits(
+            slow_admin(IDLE, 0),
+            RouteTable::new(),
+            Router::new().fallback(|| async { "fast" }),
+            limits,
+        )
+        .await;
+        async fn partial(
+            mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+            reuse: bool,
+        ) {
+            if reuse {
+                stream
+                    .write_all(b"GET /.well-known/acme-challenge/test HTTP/1.1\r\nHost: console.home.lan\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\nfast") {
+                    response.push(stream.read_u8().await.unwrap());
+                }
+                assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            }
             stream.write_all(b"GET / HTTP/1.1\r\nHost: ").await.unwrap();
-            let mut response = vec![];
-            let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+            let read = tokio::time::timeout(Duration::from_millis(700), stream.read_u8())
                 .await
                 .expect("incomplete request stayed open");
+            assert!(read.is_err());
         }
-        partial(TcpStream::connect(http).await.unwrap()).await;
-        partial(tls_connect(https, client_config(cert)).await).await;
+        for reuse in [false, true] {
+            partial(TcpStream::connect(http).await.unwrap(), reuse).await;
+            partial(tls_connect(https, client_config(cert.clone())).await, reuse).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn http1_keep_alive_outlasts_the_header_deadline() {
+        let limits = ConnectionLimits {
+            idle: Duration::from_millis(600),
+            ..short_limits()
+        };
+        let (https, _, cert, _) = spawn_proxy_with_limits(
+            slow_admin(IDLE, 0),
+            RouteTable::new(),
+            Router::new(),
+            limits,
+        )
+        .await;
+        let (mut sender, _task) = http1_over_tls(https, cert).await;
+        assert_eq!(get(&mut sender, "console.home.lan", "/").await, b"fast");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(get(&mut sender, "console.home.lan", "/").await, b"fast");
     }
 
     #[tokio::test]
