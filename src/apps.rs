@@ -633,7 +633,9 @@ fn apply_workload<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DeployError>> + Send + 'a>> {
     Box::pin(async move {
         let prepared = if app.compose.is_some() {
-            PreparedWorkload::Compose(Box::new(render_project(store, app, Some(docker)).await?))
+            PreparedWorkload::Compose(Box::new(
+                render_project(store, app, Some((docker, &change))).await?,
+            ))
         } else {
             PreparedWorkload::Container(Box::new(prepare_container(store, docker, app).await?))
         };
@@ -1539,13 +1541,13 @@ pub async fn project_for(
     store: &impl StateStore,
     record: &ApplicationRecord,
 ) -> Result<ComposeProject, DeployError> {
-    render_project(store, record, None::<&dyn DockerRuntime>).await
+    render_project(store, record, None::<(&dyn DockerRuntime, &WorkloadChange)>).await
 }
 
 async fn render_project(
     store: &impl StateStore,
     record: &ApplicationRecord,
-    docker: Option<&(impl DockerRuntime + ?Sized)>,
+    runtime: Option<(&(impl DockerRuntime + ?Sized), &WorkloadChange)>,
 ) -> Result<ComposeProject, DeployError> {
     let compose = record
         .compose
@@ -1578,7 +1580,7 @@ async fn render_project(
         record,
         &store.list_applications().await?,
     ));
-    if let Some(docker) = docker
+    if let Some((docker, _)) = runtime
         && overrides.uses_default_network(web_port.is_some() || published.is_some())
     {
         overrides.proxy_ip = Some(proxy_ip(docker, AppNetwork::Compose(&project), &mut env).await?);
@@ -1592,11 +1594,12 @@ async fn render_project(
             host_port,
         });
     }
-    if let Some(docker) = docker
+    if let Some((docker, change)) = runtime
         && !overrides.git_nonroot
     {
+        let pull_missing = !matches!(change, WorkloadChange::Pinned);
         for image in definition.images() {
-            if docker.image_nonroot(image).await? {
+            if docker.image_nonroot(image, pull_missing).await? {
                 overrides.nonroot_images.insert(image.into());
             }
         }
