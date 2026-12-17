@@ -1,7 +1,7 @@
 use crate::compose_app::{
     self, ComposeDefinition, ComposeDefinitionError, ComposeProject, Resolution,
 };
-use crate::docker::{ApplicationContainer, DockerError, DockerRuntime};
+use crate::docker::{AppNetwork, ApplicationContainer, DockerError, DockerRuntime};
 use crate::error::ErrorReport;
 use crate::ports;
 use crate::routes::RouteStore;
@@ -633,7 +633,7 @@ fn apply_workload<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DeployError>> + Send + 'a>> {
     Box::pin(async move {
         let prepared = if app.compose.is_some() {
-            PreparedWorkload::Compose(Box::new(project_for(store, app).await?))
+            PreparedWorkload::Compose(Box::new(render_project(store, app, Some(docker)).await?))
         } else {
             PreparedWorkload::Container(Box::new(prepare_container(store, docker, app).await?))
         };
@@ -691,19 +691,27 @@ async fn record_failure(
     }
 }
 
+async fn proxy_ip(
+    docker: &(impl DockerRuntime + ?Sized),
+    network: AppNetwork<'_>,
+    env: &mut Vec<(String, String)>,
+) -> Result<String, DockerError> {
+    if let Some((_, value)) = env.iter().find(|(key, _)| key == compose_app::PROXY_IP) {
+        return Ok(value.clone());
+    }
+    let ip = docker.network_gateway(network).await?.to_string();
+    env.push((compose_app::PROXY_IP.into(), ip.clone()));
+    Ok(ip)
+}
+
 async fn prepare_container(
     store: &impl StateStore,
     docker: &(impl DockerRuntime + ?Sized),
     record: &ApplicationRecord,
 ) -> Result<ApplicationContainer, DeployError> {
-    let env = store
-        .get_all_env(&record.id)
-        .await?
-        .into_iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
-
     let plan = ensure_application_networks(store, docker, record).await?;
+    let mut env = store.get_all_env(&record.id).await?;
+    proxy_ip(docker, AppNetwork::Single(&plan.primary_network), &mut env).await?;
     if docker.image_id(&record.image).await?.is_none() {
         if record.source != SOURCE_IMAGE || crate::docker::built_on_host(&record.image) {
             return Err(DeployError::Readiness(format!(
@@ -724,7 +732,7 @@ async fn prepare_container(
         network: plan.primary_network,
         additional_networks: plan.additional_networks,
         ports: web_target_publication(record),
-        env,
+        env: env.into_iter().map(|(k, v)| format!("{k}={v}")).collect(),
     })
 }
 
@@ -1524,24 +1532,29 @@ pub async fn project_for(
     store: &impl StateStore,
     record: &ApplicationRecord,
 ) -> Result<ComposeProject, DeployError> {
+    render_project(store, record, None::<&dyn DockerRuntime>).await
+}
+
+async fn render_project(
+    store: &impl StateStore,
+    record: &ApplicationRecord,
+    docker: Option<&(impl DockerRuntime + ?Sized)>,
+) -> Result<ComposeProject, DeployError> {
     let compose = record
         .compose
         .as_deref()
         .ok_or(DeployError::MissingCompose)?;
-    let env = store.get_all_env(&record.id).await?;
-    let definition = ComposeDefinition::parse_with(compose, &env, Resolution::Run)?;
-    // Only a published Application has a Web Target to put on loopback; an
-    // unpublished project stays on the Application network (ADR-0028).
-    let mut published = match (record.publication, record.web_target_port) {
-        (Publication::Web, Some(host_port)) => Some(compose_app::PublishedTarget {
-            target: definition.web_target(record.web_service.as_deref(), record.web_port)?,
-            host_port,
-        }),
-        _ => None,
+    let mut env = store.get_all_env(&record.id).await?;
+    let user_variables = env.len();
+    let project = project_name_for(&record.id);
+    let web_port = record
+        .web_target_port
+        .filter(|_| record.publication == Publication::Web);
+    let mut published = if web_port.is_some() {
+        None
+    } else {
+        crate::postgres::native_publication(store, &record.id).await?
     };
-    if published.is_none() {
-        published = crate::postgres::native_publication(store, &record.id).await?;
-    }
     let mut overrides = record
         .development
         .as_ref()
@@ -1554,17 +1567,38 @@ pub async fn project_for(
         .unwrap_or_default();
     overrides.git_nonroot = record.git.is_some();
     overrides.egress = crate::postgres::backup_egress(store, &record.id).await?;
-    crate::connectivity::validate_definition(&record.network_policy, &definition)
-        .map_err(DeployError::Connectivity)?;
     overrides.network_plan = Some(crate::connectivity::plan(
         record,
         &store.list_applications().await?,
     ));
+    if let Some(docker) = docker
+        && overrides.uses_default_network(web_port.is_some() || published.is_some())
+    {
+        overrides.proxy_ip = Some(proxy_ip(docker, AppNetwork::Compose(&project), &mut env).await?);
+    }
+    let definition = ComposeDefinition::parse_with(compose, &env, Resolution::Run)?;
+    crate::connectivity::validate_definition(&record.network_policy, &definition)
+        .map_err(DeployError::Connectivity)?;
+    if let Some(host_port) = web_port {
+        published = Some(compose_app::PublishedTarget {
+            target: definition.web_target(record.web_service.as_deref(), record.web_port)?,
+            host_port,
+        });
+    }
+    if let Some(docker) = docker
+        && !overrides.git_nonroot
+    {
+        for image in definition.images() {
+            if docker.image_nonroot(image).await? {
+                overrides.nonroot_images.insert(image.into());
+            }
+        }
+    }
     Ok(definition.render_with_overrides(
-        &project_name_for(&record.id),
+        &project,
         &project_dir_for(&record.id),
         &identity_labels(&record.id, &record.name),
-        &env,
+        &env[..user_variables],
         record.variable_delivery,
         published.as_ref(),
         &overrides,
@@ -3595,6 +3629,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_private_connection_never_supplies_the_proxy_gateway() {
+        let (store, mut docker, _, consumer, provider) = private_fixture().await;
+        let private = crate::connectivity::provider_network(&provider.id);
+        docker
+            .gateways
+            .insert(private.clone(), [192, 168, 48, 1].into());
+        let container = prepare_container(&store, &docker, &consumer).await.unwrap();
+        assert_eq!(container.additional_networks, [private]);
+        assert_eq!(container.env, ["SELF_HOST_PROXY_IP=172.18.0.1"]);
+        let project = docker.project(&project_name_for(&provider.id)).unwrap();
+        assert!(!project.yaml.contains(compose_app::PROXY_IP));
+    }
+
+    #[tokio::test]
     async fn revoking_a_grant_on_a_stopped_provider_keeps_it_stopped() {
         let (store, docker, routes, consumer, provider) = private_fixture().await;
         stop_application(&store, &docker, &routes, &provider.id)
@@ -3779,6 +3827,127 @@ mod tests {
                 .unwrap()
                 .answers_on("blog.home.lan")
         );
+    }
+
+    #[tokio::test]
+    async fn single_image_uses_its_primary_gateway_unless_the_operator_sets_one() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let pending = prepare_deploy_from_image(&store, "blog", "nginx", None, Default::default())
+            .await
+            .unwrap();
+        let network = container_name_for(&pending.record.id);
+        docker.gateways.insert(network, [192, 168, 80, 1].into());
+        let app = finish_deploy(&store, &docker, &FakeRoutes::new(), pending)
+            .await
+            .unwrap();
+        assert_eq!(
+            docker.apps.lock().unwrap()[0].env,
+            ["SELF_HOST_PROXY_IP=192.168.80.1"]
+        );
+        assert!(store.get_all_env(&app.id).await.unwrap().is_empty());
+        change_env(
+            &store,
+            &docker,
+            &app.id,
+            compose_app::PROXY_IP,
+            Some("10.0.0.1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            docker.apps.lock().unwrap()[0].env,
+            ["SELF_HOST_PROXY_IP=10.0.0.1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn compose_refreshes_the_gateway_and_image_defaults_only_on_deploy() {
+        let store = initialized_store().await;
+        let mut docker = FakeDocker::new();
+        let routes = FakeRoutes::new();
+        let source = r#"services:
+  web:
+    image: app
+    environment:
+      TRUSTED_PROXY_IPS: ${SELF_HOST_PROXY_IP}
+  db:
+    image: postgres
+    environment:
+      SELF_HOST_PROXY_IP: 10.0.0.2
+  init:
+    image: app
+    user: 0
+"#;
+        let pending = prepare_deploy_from_compose(
+            &store,
+            "blog",
+            source,
+            Some("web"),
+            Some(80),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let project = project_name_for(&pending.record.id);
+        let network = format!("{project}_default");
+        docker
+            .gateways
+            .insert(network.clone(), [192, 168, 80, 1].into());
+        docker
+            .image_users
+            .insert("app".into(), "65532:65532".into());
+        let app = finish_deploy(&store, &docker, &routes, pending)
+            .await
+            .unwrap();
+        let services = |docker: &FakeDocker| {
+            let doc: serde_yaml::Value =
+                serde_yaml::from_str(&docker.project(&project).unwrap().yaml).unwrap();
+            doc["services"].clone()
+        };
+        let first = services(&docker);
+        let web = &first["web"];
+        assert_eq!(web["environment"][compose_app::PROXY_IP], "192.168.80.1");
+        assert_eq!(web["environment"]["TRUSTED_PROXY_IPS"], "192.168.80.1");
+        assert_eq!(web["cap_drop"][0], "ALL");
+        assert_eq!(web["security_opt"][0], "no-new-privileges:true");
+        for service in ["db", "init"] {
+            assert!(first[service].get("cap_drop").is_none());
+            assert!(first[service].get("security_opt").is_none());
+        }
+        assert_eq!(
+            first["db"]["environment"][compose_app::PROXY_IP],
+            "10.0.0.2"
+        );
+        assert!(store.get_all_env(&app.id).await.unwrap().is_empty());
+        docker.gateways.insert(network, [192, 168, 96, 1].into());
+        docker.image_users.insert("app".into(), "root:root".into());
+        reconcile(&store, &docker, &routes).await.unwrap();
+        assert_eq!(services(&docker), first);
+        change_env(&store, &docker, &app.id, "OTHER", Some("1"))
+            .await
+            .unwrap();
+        let next = services(&docker);
+        assert_eq!(
+            next["web"]["environment"][compose_app::PROXY_IP],
+            "192.168.96.1"
+        );
+        assert!(next["web"].get("cap_drop").is_none());
+        change_env(
+            &store,
+            &docker,
+            &app.id,
+            compose_app::PROXY_IP,
+            Some("10.0.0.3"),
+        )
+        .await
+        .unwrap();
+        let last = services(&docker);
+        assert_eq!(
+            last["web"]["environment"][compose_app::PROXY_IP],
+            "10.0.0.3"
+        );
+        assert_eq!(last["db"]["environment"][compose_app::PROXY_IP], "10.0.0.2");
     }
 
     #[tokio::test]
@@ -5246,7 +5415,10 @@ services:
         change_env(&store, &docker, &app.id, "TITLE", Some("Writing"))
             .await
             .unwrap();
-        assert!(docker.apps.lock().unwrap()[0].env.is_empty());
+        assert_eq!(
+            docker.apps.lock().unwrap()[0].env,
+            ["SELF_HOST_PROXY_IP=172.18.0.1"]
+        );
         docker.pull_failure = None;
         let deployed = update_application(&store, &docker, &routes, &app.id, Default::default())
             .await
@@ -5254,7 +5426,10 @@ services:
         assert!(deployed.last_error.is_none());
         let apps = docker.apps.lock().unwrap();
         assert_eq!(apps[0].image, "blog:v2");
-        assert_eq!(apps[0].env, ["TITLE=Writing"]);
+        assert_eq!(
+            apps[0].env,
+            ["TITLE=Writing", "SELF_HOST_PROXY_IP=172.18.0.1"]
+        );
     }
 
     #[tokio::test]
@@ -5593,11 +5768,9 @@ services:
         // Resolved by the Platform, and written so `docker compose` leaves
         // the dollar alone.
         assert_eq!(doc["services"]["web"]["environment"]["MODEL"], "a$$b");
-        assert!(
-            doc["services"]["side"]["environment"].is_null(),
-            "{}",
-            project.yaml
-        );
+        let side = doc["services"]["side"]["environment"].as_mapping().unwrap();
+        assert_eq!(side.len(), 1);
+        assert_eq!(side[compose_app::PROXY_IP], "172.18.0.1");
     }
 
     /// An Application kept on broadcast delivery still gets every Variable

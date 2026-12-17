@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use crate::docker::APP_NETWORK;
 use crate::store::VariableDelivery;
 
+pub(crate) const PROXY_IP: &str = "SELF_HOST_PROXY_IP";
+
 /// Host ports the Platform Infra already answers on. A Compose service that
 /// asks for one would either fail to start or take the Platform down with it.
 pub const PLATFORM_PORTS: &[u16] = &[53, 80, 443, 3721, 15432];
@@ -49,6 +51,11 @@ const SERVICE_KEYS: &[&str] = &[
     "stop_grace_period",
     "init",
     "container_name",
+    "cap_drop",
+    "security_opt",
+    "read_only",
+    "tmpfs",
+    "pids_limit",
 ];
 
 const TOP_LEVEL_KEYS: &[&str] = &["version", "name", "services", "volumes"];
@@ -272,15 +279,21 @@ pub struct RenderOverrides {
     pub egress: bool,
     /// Git Application processes cannot regain root through setuid binaries.
     pub git_nonroot: bool,
+    pub nonroot_images: BTreeSet<String>,
+    pub proxy_ip: Option<String>,
 }
 
 impl RenderOverrides {
+    pub(crate) fn uses_default_network(&self, published: bool) -> bool {
+        self.network_plan
+            .as_ref()
+            .is_none_or(|plan| !plan.provider || published || self.egress)
+    }
+
     pub fn service_hostname(service: impl Into<String>, hostname: impl Into<String>) -> Self {
         Self {
             service_hostnames: [(service.into(), hostname.into())].into_iter().collect(),
-            network_plan: None,
-            egress: false,
-            git_nonroot: false,
+            ..Self::default()
         }
     }
 }
@@ -395,6 +408,13 @@ impl ComposeDefinition {
         self.referenced.clone()
     }
 
+    pub(crate) fn images(&self) -> BTreeSet<&str> {
+        self.services
+            .iter()
+            .map(|service| service.image.as_str())
+            .collect()
+    }
+
     pub fn service(&self, name: &str) -> Option<&ServiceDefinition> {
         self.services.iter().find(|s| s.name == name)
     }
@@ -499,12 +519,19 @@ impl ComposeDefinition {
             containers.push((service.name.clone(), container.clone()));
 
             body.insert("container_name".into(), container.into());
-            if overrides.git_nonroot {
-                body.insert(
-                    "security_opt".into(),
-                    Value::Sequence(vec!["no-new-privileges:true".into()]),
-                );
-                body.insert("cap_drop".into(), Value::Sequence(vec!["ALL".into()]));
+            let nonroot = overrides.nonroot_images.contains(&service.image)
+                && body
+                    .get("user")
+                    .is_none_or(|user| crate::docker::nonroot_user(&scalar_to_string(user)));
+            if overrides.git_nonroot || nonroot {
+                for (key, value) in [
+                    ("security_opt", "no-new-privileges:true"),
+                    ("cap_drop", "ALL"),
+                ] {
+                    if overrides.git_nonroot || !body.contains_key(key) {
+                        body.insert(key.into(), Value::Sequence(vec![value.into()]));
+                    }
+                }
             }
             if let Some(hostname) = overrides.service_hostnames.get(&service.name) {
                 body.insert("hostname".into(), hostname.clone().into());
@@ -519,7 +546,7 @@ impl ComposeDefinition {
                     // Docker does not publish ports on an internal-only network.
                     // The dormant native adapter and backups add this unshared
                     // bridge; other providers stay internal-only.
-                    if published.is_some() || overrides.egress {
+                    if overrides.uses_default_network(published.is_some()) {
                         attachments.push("default".into());
                     }
                     attachments
@@ -544,6 +571,11 @@ impl ComposeDefinition {
                 for (k, v) in variables {
                     environment.insert(k.clone(), v.clone());
                 }
+            }
+            if let Some(ip) = &overrides.proxy_ip {
+                environment
+                    .entry(PROXY_IP.into())
+                    .or_insert_with(|| ip.clone());
             }
             if !environment.is_empty() {
                 body.insert("environment".into(), to_string_mapping(&environment));
@@ -623,11 +655,7 @@ impl ComposeDefinition {
             top.insert("volumes".into(), Value::Mapping(m));
         }
         let mut networks = Mapping::new();
-        if overrides
-            .network_plan
-            .as_ref()
-            .is_none_or(|plan| !plan.provider || published.is_some() || overrides.egress)
-        {
+        if overrides.uses_default_network(published.is_some()) {
             networks.insert("default".into(), Value::Mapping(Mapping::new()));
         }
         if overrides
@@ -1623,6 +1651,29 @@ services:
                 .contains("container_name: sf-app-k3n8qz4v2x1p-hermes")
         );
         assert!(!project.yaml.contains("container_name: hermes\n"));
+    }
+
+    #[test]
+    fn compose_passes_explicit_container_restrictions_through() {
+        let def = ComposeDefinition::parse(
+            r#"services:
+  web:
+    image: example
+    cap_drop: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/run, /tmp]
+    pids_limit: 100
+"#,
+        )
+        .unwrap();
+        let doc: Value = serde_yaml::from_str(&render(&def).yaml).unwrap();
+        let web = &doc["services"]["web"];
+        assert_eq!(web["cap_drop"][0], "NET_RAW");
+        assert_eq!(web["security_opt"][0], "no-new-privileges:true");
+        assert_eq!(web["read_only"], true);
+        assert_eq!(web["tmpfs"][1], "/tmp");
+        assert_eq!(web["pids_limit"], 100);
     }
 
     #[test]

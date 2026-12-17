@@ -40,6 +40,15 @@ loopback instead (ADR-0019): reachable by the proxy, and by nothing on the
 LAN. The port is chosen once and kept, and only the web target's service gets
 one.
 
+On each deploy, the Platform sets `SELF_HOST_PROXY_IP` to the gateway of
+`<project>_default` for Compose or the Application network for a single
+image. An explicit value in the service environment or Application Variables
+takes precedence. Internal-only providers have no default bridge.
+
+Before trusting [client address headers](routing.md#client-addresses), check
+that the connection comes from that exact IP. A private connection to a
+database can put other Applications on the same `sf-private-*` network.
+
 ## Published ports
 
 `ports` are passed through and published on the Host directly, without
@@ -188,12 +197,24 @@ the file, then switch with `{"variable_delivery": "referenced"}` in
 `PUT /apps/id/{id}`. The rendered project changes, so the switch redeploys
 the Application.
 
+For single-image Applications, Docker reads Variables from a temporary
+file that only the Platform account can read. Each value must fit on one
+line. The Platform removes the file when `docker run` finishes.
+
 ## Supported service keys
 
 `image` (required), `command`, `entrypoint`, `environment`, `ports`,
 `volumes`, `extra_hosts`, `dns`, `restart`, `depends_on`, `deploy`, `healthcheck`,
-`labels`, `working_dir`, `user`, `expose`, `stop_grace_period`, `init`.
+`labels`, `working_dir`, `user`, `expose`, `stop_grace_period`, `init`,
+`cap_drop`, `security_opt`, `read_only`, `tmpfs` and `pids_limit`.
 `container_name` is accepted and replaced.
+
+When an image declares a non-root user, the Platform defaults to
+`cap_drop: ["ALL"]` and `security_opt: ["no-new-privileges:true"]`.
+This also applies to single-image Applications. A root entrypoint keeps
+its privileges unless the Compose file sets restrictions. Upgrading the
+Platform leaves running containers alone. The defaults apply when the
+Operator deploys or recreates an Application.
 
 `extra_hosts` takes the short syntax only, one `HOST:ADDRESS` string per
 list item. Docker resolves the address `host-gateway` to the Host, so

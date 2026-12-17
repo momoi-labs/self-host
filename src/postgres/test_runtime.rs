@@ -133,6 +133,17 @@ impl DockerRuntime for PausedRemoval {
         self.inner.restart_count(name).await
     }
 
+    async fn network_gateway(
+        &self,
+        network: AppNetwork<'_>,
+    ) -> Result<std::net::IpAddr, DockerError> {
+        self.inner.network_gateway(network).await
+    }
+
+    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
+        self.inner.image_nonroot(image).await
+    }
+
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
         self.inner.ensure_network(name).await
     }

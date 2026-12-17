@@ -311,6 +311,26 @@ pub(crate) async fn test(storage: &BackupStorage) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_the_host_owner_can_reach_the_container_readable_backup_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("sf-conf-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("postgres-backups");
+        let dir = parent.join("database");
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for contents in ["first", "replacement"] {
+            write_conf(&dir, contents).unwrap();
+            assert_eq!(mode(&parent), 0o700);
+            assert_eq!(mode(&dir), 0o755);
+            let file = dir.join("pgbackrest.conf");
+            assert_eq!(mode(&file), 0o644);
+            assert_eq!(std::fs::read_to_string(file).unwrap(), contents);
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn storage() -> BackupStorage {
         BackupStorage {
             id: STORAGE_ID.into(),

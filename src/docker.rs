@@ -1,4 +1,6 @@
+mod gateway;
 mod private_networks;
+pub use gateway::AppNetwork;
 
 use crate::compose_app::ComposeProject;
 use async_trait::async_trait;
@@ -224,6 +226,11 @@ pub trait DockerRuntime: Send + Sync {
     /// How many times the runtime restarted the container. `None` when there
     /// is no container to ask about.
     async fn restart_count(&self, name: &str) -> Result<Option<u32>, DockerError>;
+    async fn network_gateway(
+        &self,
+        network: AppNetwork<'_>,
+    ) -> Result<std::net::IpAddr, DockerError>;
+    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError>;
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError>;
     async fn ensure_private_network(&self, name: &str) -> Result<(), DockerError>;
     /// Reconciles only Platform private networks. Never starts a container.
@@ -472,7 +479,7 @@ impl DockerRuntime for CliDocker {
                 });
         let guard_name = format!("sf_guard_{:032x}", rand::random::<u128>());
         let mut guard_context = None;
-        let mut cleanup = SourceBuildFiles::default();
+        let mut cleanup = TemporaryFiles::default();
         if needs_guard {
             let architecture = source_docker(
                 build.registry_config.as_deref(),
@@ -802,6 +809,39 @@ impl DockerRuntime for CliDocker {
         Ok((!id.is_empty()).then_some(id))
     }
 
+    async fn network_gateway(
+        &self,
+        network: AppNetwork<'_>,
+    ) -> Result<std::net::IpAddr, DockerError> {
+        network.gateway(|args| docker_output(args))
+    }
+
+    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
+        let step = format!("failed to inspect the user of image '{image}'");
+        let inspect = || {
+            docker_output([
+                "image",
+                "inspect",
+                "--format",
+                r#"{{with index .Config "User"}}{{.}}{{end}}"#,
+                image,
+            ])
+            .map_err(|error| DockerError::spawn(&step, error))
+        };
+        let mut result = inspect()?;
+        if !result.status.success()
+            && !built_on_host(image)
+            && String::from_utf8_lossy(&result.stderr).contains("No such image")
+        {
+            self.pull_image(image).await?;
+            result = inspect()?;
+        }
+        if !result.status.success() {
+            return Err(DockerError::refused(step, &result));
+        }
+        Ok(nonroot_user(&String::from_utf8_lossy(&result.stdout)))
+    }
+
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
         let output = docker_output(["network", "inspect", name])
             .map_err(|e| DockerError::spawn("failed to inspect the Docker network", e))?;
@@ -983,77 +1023,12 @@ impl DockerRuntime for CliDocker {
     }
 
     async fn run_application(&self, config: ApplicationContainer) -> Result<(), DockerError> {
-        // Remove any previous container with the same name (recreate path).
-        let _ = docker_output(["rm", "-f", &config.name]);
-
-        let mut args = vec![
-            "run".to_string(),
-            "-d".to_string(),
-            "--name".to_string(),
-            config.name.clone(),
-            "--restart".to_string(),
-            "unless-stopped".to_string(),
-            "--network".to_string(),
-            config.network.clone(),
-        ];
-
-        if crate::deployments::immutable_image(&config.image) {
-            args.extend(["--pull".into(), "never".into()]);
-        }
-
-        for network in &config.additional_networks {
-            args.extend(["--network".into(), network.clone()]);
-        }
-        // Names under the DNS Suffix resolve through the Platform's DNS.
-        if let Some(resolver) = crate::dns::container_resolver() {
-            args.extend(["--dns".into(), resolver.to_string()]);
-        }
-
-        if config
+        let nonroot = config
             .labels
             .iter()
             .any(|(key, value)| key == "sf.source" && value == "git")
-        {
-            args.extend([
-                "--security-opt".into(),
-                "no-new-privileges:true".into(),
-                "--cap-drop".into(),
-                "ALL".into(),
-            ]);
-        }
-
-        for (key, value) in &config.labels {
-            args.push("--label".into());
-            args.push(format!("{key}={value}"));
-        }
-
-        for port in &config.ports {
-            args.push("-p".into());
-            args.push(port.clone());
-        }
-
-        for e in &config.env {
-            args.push("-e".into());
-            args.push(e.clone());
-        }
-
-        args.push(config.image.clone());
-
-        let output = docker_output(&args).map_err(|e| {
-            DockerError::spawn(
-                format!("failed to start Application container '{}'", config.name),
-                e,
-            )
-        })?;
-
-        if !output.status.success() {
-            return Err(DockerError::refused(
-                format!("failed to start Application container '{}'", config.name),
-                &output,
-            ));
-        }
-
-        Ok(())
+            || self.image_nonroot(&config.image).await?;
+        config.run(nonroot, |args| docker_output(args))
     }
 
     async fn remove_container(&self, name: &str) -> Result<(), DockerError> {
@@ -1509,6 +1484,11 @@ fn created_meanwhile(name: &str, create: &std::process::Output) -> bool {
         && docker_output(["network", "inspect", name]).is_ok_and(|output| output.status.success())
 }
 
+pub(crate) fn nonroot_user(user: &str) -> bool {
+    let uid = user.split(':').next().unwrap_or_default().trim();
+    !uid.is_empty() && uid != "root" && uid.parse::<u32>() != Ok(0)
+}
+
 pub fn built_on_host(image: &str) -> bool {
     image.starts_with("sf-img-")
         || image.starts_with("self-host-dev-")
@@ -1525,11 +1505,11 @@ fn source_refusal(reason: impl Into<String>) -> DockerError {
 }
 
 #[derive(Default)]
-struct SourceBuildFiles {
+struct TemporaryFiles {
     files: Vec<std::path::PathBuf>,
     directories: Vec<std::path::PathBuf>,
 }
-impl Drop for SourceBuildFiles {
+impl Drop for TemporaryFiles {
     fn drop(&mut self) {
         for file in &self.files {
             let _ = std::fs::remove_file(file);
@@ -1537,6 +1517,112 @@ impl Drop for SourceBuildFiles {
         for directory in &self.directories {
             let _ = std::fs::remove_dir_all(directory);
         }
+    }
+}
+
+impl TemporaryFiles {
+    fn env_file(&mut self, env: &[String]) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let path = std::env::temp_dir().join(format!("sf-env-{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        self.files.push(path.clone());
+        for entry in env {
+            if entry.contains(['\n', '\r', '\0'])
+                || entry.split_once('=').is_none_or(|(key, _)| {
+                    key.is_empty() || key.starts_with('#') || key.contains(char::is_whitespace)
+                })
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Docker env files require one KEY=VALUE per line",
+                ));
+            }
+            writeln!(file, "{entry}")?;
+        }
+        Ok(path)
+    }
+}
+
+impl ApplicationContainer {
+    fn run(
+        &self,
+        nonroot: bool,
+        mut docker: impl FnMut(&[String]) -> std::io::Result<std::process::Output>,
+    ) -> Result<(), DockerError> {
+        let mut args = vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--name".to_string(),
+            self.name.clone(),
+            "--restart".to_string(),
+            "unless-stopped".to_string(),
+            "--network".to_string(),
+            self.network.clone(),
+        ];
+
+        if crate::deployments::immutable_image(&self.image) {
+            args.extend(["--pull".into(), "never".into()]);
+        }
+
+        for network in &self.additional_networks {
+            args.extend(["--network".into(), network.clone()]);
+        }
+        if let Some(resolver) = crate::dns::container_resolver() {
+            args.extend(["--dns".into(), resolver.to_string()]);
+        }
+
+        if nonroot {
+            args.extend([
+                "--security-opt".into(),
+                "no-new-privileges:true".into(),
+                "--cap-drop".into(),
+                "ALL".into(),
+            ]);
+        }
+
+        for (key, value) in &self.labels {
+            args.push("--label".into());
+            args.push(format!("{key}={value}"));
+        }
+
+        for port in &self.ports {
+            args.push("-p".into());
+            args.push(port.clone());
+        }
+
+        let mut cleanup = TemporaryFiles::default();
+        if !self.env.is_empty() {
+            let path = cleanup.env_file(&self.env).map_err(|error| {
+                DockerError::spawn("failed to prepare the Application environment", error)
+            })?;
+            args.extend(["--env-file".into(), path.to_string_lossy().into_owned()]);
+        }
+        args.push(self.image.clone());
+
+        let _ = docker(&["rm".into(), "-f".into(), self.name.clone()]);
+        let output = docker(&args);
+        drop(cleanup);
+        let output = output.map_err(|e| {
+            DockerError::spawn(
+                format!("failed to start Application container '{}'", self.name),
+                e,
+            )
+        })?;
+
+        if !output.status.success() {
+            return Err(DockerError::refused(
+                format!("failed to start Application container '{}'", self.name),
+                &output,
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -1941,16 +2027,20 @@ fn write_project(project: &ComposeProject) -> Result<(), DockerError> {
         })?;
     }
     let path = project_file(project);
-    std::fs::write(&path, &project.yaml).map_err(|e| io("write compose.yml", e))?;
-
-    // The rendered project carries the Application's environment, which is
-    // where an Operator's API tokens and database passwords end up. It is
-    // generated from state that is already `0600`; it must not be the copy
-    // anyone on the Host can read. The bind-mounted data directories keep
-    // their own permissions: a container runs as its own user and has to be
-    // able to reach them.
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| io("restrict compose.yml", e))
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| io("open compose.yml", e))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| io("restrict compose.yml", e))?;
+    file.write_all(project.yaml.as_bytes())
+        .map_err(|e| io("write compose.yml", e))
 }
 
 fn compose(project: &ComposeProject, verb: &[&str], step: &str) -> Result<(), DockerError> {
@@ -2086,6 +2176,8 @@ pub struct FakeDocker {
     pub registry: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// Compose projects recreated, by name.
     pub recreated: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub gateways: std::collections::HashMap<String, std::net::IpAddr>,
+    pub image_users: std::collections::HashMap<String, String>,
     pub network_syncs: std::sync::Arc<std::sync::Mutex<Vec<RecordedNetworkSync>>>,
     pub health: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// The bytes each volume holds, by name.
@@ -2121,6 +2213,8 @@ impl FakeDocker {
             compose_restart_pause: None,
             registry: Default::default(),
             recreated: Default::default(),
+            gateways: Default::default(),
+            image_users: Default::default(),
             network_syncs: Default::default(),
             health: Default::default(),
             volumes: Default::default(),
@@ -2296,6 +2390,24 @@ impl DockerRuntime for FakeDocker {
     async fn restart_count(&self, name: &str) -> Result<Option<u32>, DockerError> {
         let running = self.apps.lock().unwrap().iter().any(|a| a.name == name);
         Ok(running.then_some(0))
+    }
+
+    async fn network_gateway(
+        &self,
+        network: AppNetwork<'_>,
+    ) -> Result<std::net::IpAddr, DockerError> {
+        Ok(self
+            .gateways
+            .get(&network.name())
+            .copied()
+            .unwrap_or([172, 18, 0, 1].into()))
+    }
+
+    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
+        Ok(self
+            .image_users
+            .get(image)
+            .is_some_and(|user| nonroot_user(user)))
     }
 
     async fn ensure_network(&self, _name: &str) -> Result<(), DockerError> {
@@ -2778,6 +2890,17 @@ where
 
     async fn restart_count(&self, name: &str) -> Result<Option<u32>, DockerError> {
         (**self).restart_count(name).await
+    }
+
+    async fn network_gateway(
+        &self,
+        network: AppNetwork<'_>,
+    ) -> Result<std::net::IpAddr, DockerError> {
+        (**self).network_gateway(network).await
+    }
+
+    async fn image_nonroot(&self, image: &str) -> Result<bool, DockerError> {
+        (**self).image_nonroot(image).await
     }
 
     async fn ensure_network(&self, name: &str) -> Result<(), DockerError> {
@@ -3281,6 +3404,71 @@ mod tests {
         assert!(parse_stats_line(r#"{"CPUPerc":"1%"}"#).is_none());
     }
 
+    #[test]
+    fn only_explicit_nonroot_users_get_the_container_defaults() {
+        for user in ["", "root", "0", "00", "root:users", "0:1000", ":1000"] {
+            assert!(!nonroot_user(user), "{user}");
+        }
+        for user in ["65532:65532", "1000", "node", "user:group", "1000:0"] {
+            assert!(nonroot_user(user), "{user}");
+        }
+    }
+
+    #[test]
+    fn docker_run_keeps_secrets_in_a_private_file_until_the_command_finishes() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut app = ApplicationContainer {
+            name: "test".into(),
+            network: "sf-app-test".into(),
+            additional_networks: vec![],
+            ports: vec![],
+            labels: vec![],
+            image: "example".into(),
+            env: vec!["TOKEN=synthetic value=2".into(), "EMPTY=".into()],
+        };
+        for (nonroot, status) in [(true, 0), (false, 1)] {
+            let mut path = None;
+            let result = app.run(nonroot, |args| {
+                if args[0] == "run" {
+                    assert!(
+                        !args
+                            .iter()
+                            .any(|arg| arg == "-e" || arg == "--env" || arg.contains("synthetic"))
+                    );
+                    assert_eq!(
+                        args.windows(2).any(|pair| pair == ["--cap-drop", "ALL"]),
+                        nonroot
+                    );
+                    assert_eq!(
+                        args.windows(2)
+                            .any(|pair| pair == ["--security-opt", "no-new-privileges:true"]),
+                        nonroot
+                    );
+                    let index = args.iter().position(|arg| arg == "--env-file").unwrap();
+                    let file = Path::new(&args[index + 1]);
+                    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                    assert_eq!(
+                        std::fs::read_to_string(file).unwrap(),
+                        "TOKEN=synthetic value=2\nEMPTY=\n"
+                    );
+                    path = Some(file.to_owned());
+                }
+                Ok(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(status << 8),
+                    stdout: vec![],
+                    stderr: vec![],
+                })
+            });
+            assert_eq!(result.is_ok(), status == 0);
+            assert!(!path.unwrap().exists());
+        }
+        app.env = vec!["TOKEN=value\nOTHER=unwanted".into()];
+        assert!(
+            app.run(false, |_| panic!("must not remove the old container"))
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn case_h_compose_recreate_writes_updated_project_file() {
         let dir = std::env::temp_dir().join(format!("sf-recreate-{}", rand::random::<u64>()));
@@ -3296,6 +3484,7 @@ mod tests {
         };
         let _ = CliDocker.compose_recreate(&project).await;
         let written = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(written, "new: [\n");
     }
