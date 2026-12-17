@@ -1532,6 +1532,93 @@ impl Drop for TemporaryFiles {
     }
 }
 
+const DOCKER_RUN_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+fn prepare_run_env<'a>(
+    env: &'a [String],
+    command: &mut std::process::Command,
+) -> std::io::Result<Vec<&'a str>> {
+    let mut lines = Vec::new();
+    let mut multiline = Vec::new();
+    for entry in env {
+        let (key, value) = entry
+            .split_once('=')
+            .filter(|(key, _)| {
+                !key.is_empty()
+                    && !key.contains('#')
+                    && !key.contains(char::is_whitespace)
+                    && !entry.contains('\0')
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid Docker environment entry",
+                )
+            })?;
+        if value.contains(['\n', '\r']) {
+            multiline.push((key, value));
+        } else {
+            lines.push(entry.as_str());
+        }
+    }
+    if multiline.is_empty() {
+        return Ok(lines);
+    }
+
+    command.env_clear();
+    let mut host_keys = std::collections::HashSet::new();
+    for (key, value) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| DOCKER_RUN_ENV.contains(&name))
+        {
+            command.env(&key, value);
+        }
+        host_keys.insert(key.to_ascii_uppercase());
+    }
+    for (key, value) in multiline {
+        let name = key.to_ascii_uppercase();
+        if DOCKER_RUN_ENV.contains(&name.as_str())
+            || name.starts_with("DOCKER_")
+            || name.starts_with("LD_")
+            || name.starts_with("DYLD_")
+            || name.ends_with("_PROXY")
+            || host_keys.contains(std::ffi::OsStr::new(&name))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "multiline Variable '{key}' uses a reserved Docker or Platform environment name"
+                ),
+            ));
+        }
+        command.arg("-e").arg(key).env(key, value);
+    }
+    Ok(lines)
+}
+
 impl TemporaryFiles {
     fn env_file(
         &mut self,
@@ -1541,6 +1628,7 @@ impl TemporaryFiles {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+        let lines = prepare_run_env(env, command)?;
         let directory = crate::file_store::state_dir().join("env-files");
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -1560,26 +1648,8 @@ impl TemporaryFiles {
             .mode(0o600)
             .open(&path)?;
         self.files.push(path.clone());
-        for entry in env {
-            let (key, value) = entry
-                .split_once('=')
-                .filter(|(key, _)| {
-                    !key.is_empty()
-                        && !key.contains('#')
-                        && !key.contains(char::is_whitespace)
-                        && !entry.contains('\0')
-                })
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "invalid Docker environment entry",
-                    )
-                })?;
-            if value.contains(['\n', '\r']) {
-                command.arg("-e").arg(key).env(key, value);
-            } else {
-                writeln!(file, "{entry}")?;
-            }
+        for entry in lines {
+            writeln!(file, "{entry}")?;
         }
         Ok(path)
     }
@@ -3556,6 +3626,63 @@ mod tests {
     }
 
     #[test]
+    fn docker_run_rejects_reserved_multiline_names_before_removing_the_container() {
+        let mut app = ApplicationContainer {
+            name: "test".into(),
+            network: "sf-app-test".into(),
+            additional_networks: vec![],
+            ports: vec![],
+            labels: vec![],
+            image: "example".into(),
+            env: vec![],
+        };
+        for entry in [
+            "DOCKER_HOST=tcp://attacker:2375\n",
+            "docker_config=x\ny",
+            "DOCKER_CUSTOM=x\ny",
+            "LD_PRELOAD=x\ny",
+            "Dyld_insert_libraries=x\ry",
+            "PATH=x\ny",
+            "HOME=x\ny",
+            "USER=x\ny",
+            "TMPDIR=x\ny",
+            "XDG_CONFIG_HOME=x\ny",
+            "XDG_RUNTIME_DIR=x\ny",
+            "SSL_CERT_FILE=x\ny",
+            "SSL_CERT_DIR=x\ny",
+            "http_proxy=x\ny",
+            "NO_PROXY=x\ny",
+            "custom_proxy=x\ny",
+            "cargo_manifest_dir=x\ny",
+        ] {
+            app.env = vec!["TOKEN=synthetic".into(), entry.into()];
+            let error = app
+                .run(false, |_| panic!("must not remove the old container"))
+                .unwrap_err();
+            let DockerError::Command(_, cause) = error else {
+                panic!("expected an invalid environment entry");
+            };
+            let cause = cause.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(cause.kind(), std::io::ErrorKind::InvalidInput);
+            let (key, value) = entry.split_once('=').unwrap();
+            assert!(cause.to_string().contains(key));
+            assert!(!cause.to_string().contains(value));
+        }
+    }
+
+    #[test]
+    fn docker_run_excludes_unrelated_host_variables_from_the_child() {
+        let mut child = std::process::Command::new("sh");
+        child.args([
+            "-c",
+            r#"test -z "${CARGO_MANIFEST_DIR+x}" && test -n "$KEY""#,
+        ]);
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        prepare_run_env(&["KEY=first\nOTHER=second".into()], &mut child).unwrap();
+        assert!(child.status().unwrap().success());
+    }
+
+    #[test]
     fn docker_run_inherits_multiline_values_by_name_only() {
         use std::os::unix::process::ExitStatusExt;
         let app = ApplicationContainer {
@@ -3567,6 +3694,7 @@ mod tests {
             image: "example".into(),
             env: vec![
                 "TOKEN=synthetic".into(),
+                "DOCKER_HOST=tcp://internal:2375".into(),
                 "KEY=first\nOTHER=second".into(),
                 "JSON=one\rtwo".into(),
             ],
@@ -3577,15 +3705,23 @@ mod tests {
             if args[0] == "run" {
                 assert!(args.windows(2).any(|pair| pair == ["-e", "KEY"]));
                 assert!(args.windows(2).any(|pair| pair == ["-e", "JSON"]));
-                assert!(
-                    !args
-                        .iter()
-                        .any(|arg| arg.contains(['=', '\r', '\n']) || arg.contains("synthetic"))
-                );
+                assert!(!args.iter().any(|arg| arg.contains(['=', '\r', '\n'])
+                    || arg.contains("synthetic")
+                    || arg.contains("tcp://internal:2375")));
                 let env = command
                     .get_envs()
                     .collect::<std::collections::HashMap<_, _>>();
-                assert_eq!(env.len(), 2);
+                let mut expected = 2;
+                for key in DOCKER_RUN_ENV {
+                    if let Some(value) = std::env::var_os(key) {
+                        assert!(
+                            env[std::ffi::OsStr::new(key)] == Some(value.as_os_str()),
+                            "{key}"
+                        );
+                        expected += 1;
+                    }
+                }
+                assert_eq!(env.len(), expected);
                 assert_eq!(
                     env[std::ffi::OsStr::new("KEY")].unwrap(),
                     "first\nOTHER=second"
@@ -3593,7 +3729,11 @@ mod tests {
                 assert_eq!(env[std::ffi::OsStr::new("JSON")].unwrap(), "one\rtwo");
                 let index = args.iter().position(|arg| *arg == "--env-file").unwrap();
                 let file = Path::new(args[index + 1]);
-                assert_eq!(std::fs::read_to_string(file).unwrap(), "TOKEN=synthetic\n");
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                assert_eq!(
+                    std::fs::read_to_string(file).unwrap(),
+                    "TOKEN=synthetic\nDOCKER_HOST=tcp://internal:2375\n"
+                );
                 path = Some(file.to_owned());
             } else {
                 assert_eq!(command.get_envs().count(), 0);
