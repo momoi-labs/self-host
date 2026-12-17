@@ -711,7 +711,9 @@ async fn prepare_container(
 ) -> Result<ApplicationContainer, DeployError> {
     let plan = ensure_application_networks(store, docker, record).await?;
     let mut env = store.get_all_env(&record.id).await?;
-    proxy_ip(docker, AppNetwork::Single(&plan.primary_network), &mut env).await?;
+    if !plan.internal_networks.contains(&plan.primary_network) {
+        proxy_ip(docker, AppNetwork::Single(&plan.primary_network), &mut env).await?;
+    }
     if docker.image_id(&record.image).await?.is_none() {
         if record.source != SOURCE_IMAGE || crate::docker::built_on_host(&record.image) {
             return Err(DeployError::Readiness(format!(
@@ -3640,6 +3642,19 @@ mod tests {
         assert_eq!(container.env, ["SELF_HOST_PROXY_IP=172.18.0.1"]);
         let project = docker.project(&project_name_for(&provider.id)).unwrap();
         assert!(!project.yaml.contains(compose_app::PROXY_IP));
+    }
+
+    #[tokio::test]
+    async fn a_private_single_image_provider_gets_no_proxy_ip() {
+        let (store, docker, _, _, mut provider) = private_fixture().await;
+        provider.compose = None;
+        provider.source = SOURCE_IMAGE.into();
+        let container = prepare_container(&store, &docker, &provider).await.unwrap();
+        assert_eq!(
+            container.network,
+            crate::connectivity::provider_network(&provider.id)
+        );
+        assert!(container.env.is_empty());
     }
 
     #[tokio::test]
