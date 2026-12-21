@@ -20,6 +20,9 @@ repository="$PWD"
 if [[ "$target" == *-linux-* ]]; then
   [[ "$(zig version)" = 0.13.0 ]] || { echo "s6 releases require Zig 0.13.0" >&2; exit 1; }
 else
+  if [[ "$(uname -sm)" = "Darwin arm64" && "$cc_target" = x86_64 ]]; then
+    exec arch -x86_64 /bin/bash "$0" "$target"
+  fi
   [[ "$(uname -s)" = Darwin && "$(uname -m)" = "$cc_target" ]] || {
     echo "Build macOS s6 on a native $cc_target runner" >&2; exit 1;
   }
@@ -30,7 +33,7 @@ s6_sha256=eab9c46e22b66b16135f9a05ec68a0ea287d9060b84d10defaaa2caad158ab52
 skalibs_sha256=f9c905e74935c6fe911c7e344e3e89d5fbd2014c1a04650b524b15ce9b5635d1
 tools=(s6-svscan s6-supervise s6-svscanctl s6-svc s6-svwait s6-svok s6-svstat s6-log s6-setlock s6-ftrigrd)
 output="$PWD/target/$target/release/s6"
-work=$(mktemp -d /tmp/self-host-s6.XXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/self-host-s6.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 fetch() {
@@ -45,25 +48,25 @@ fetch() {
 fetch skalibs "$skalibs_version" "$skalibs_sha256"
 fetch s6 "$s6_version" "$s6_sha256"
 export CFLAGS=-Os
+configure_skalibs=(--disable-shared)
+configure_s6=(--disable-execline)
 if [[ "$target" == *-linux-* ]]; then
   export CC="zig cc -target $cc_target -mcpu=baseline"
-  configure_skalibs=(--host="$cc_target" --with-sysdep-devurandom=yes
+  configure_skalibs+=(--host="$cc_target" --with-sysdep-devurandom=yes
     --with-sysdep-posixspawnearlyreturn=no --with-sysdep-procselfexe=/proc/self/exe
     --with-sysdep-selectinfinite=yes)
-  configure_s6=(--host="$cc_target" --enable-static-libc)
+  configure_s6+=(--host="$cc_target" --enable-static-libc)
   make_tools=(AR='zig ar' RANLIB='zig ranlib')
   prefix=/usr/libexec/self-host/s6
 else
   export CC=clang
   # Do not accidentally link a release to the builder's Homebrew libraries.
-  export CPPFLAGS= LDFLAGS=
+  export CPPFLAGS='' LDFLAGS=''
   # Target the oldest supported macOS. A newer SDK otherwise lets configure
   # detect APIs such as pipe2 that crash s6-svscan on older Hosts.
   export MACOSX_DEPLOYMENT_TARGET=13.0
   CFLAGS="$CFLAGS -Werror=unguarded-availability-new"
-  configure_skalibs=()
-  configure_s6=()
-  make_tools=()
+  make_tools=(AR=ar RANLIB=ranlib)
   prefix="${SELF_HOST_S6_PREFIX:-/Library/PrivilegedHelperTools/dev.momoi.self-host.s6}"
   # select readability does not mean POLLHUP. The pinned skalibs version
   # otherwise makes s6-svscan fail on every macOS shutdown.
@@ -71,13 +74,13 @@ else
 fi
 (
   cd "$work/skalibs-$skalibs_version"
-  ./configure "${configure_skalibs[@]}" --prefix="$work/deps" --disable-shared
+  ./configure "${configure_skalibs[@]}" --prefix="$work/deps"
   make -j"${SELF_HOST_BUILD_JOBS:-2}" "${make_tools[@]}"
   make install "${make_tools[@]}"
 )
 (
   cd "$work/s6-$s6_version"
-  ./configure "${configure_s6[@]}" --disable-execline \
+  ./configure "${configure_s6[@]}" \
     --enable-absolute-paths --bindir="$prefix" --libexecdir="$prefix" \
     --with-sysdeps="$work/deps/lib/skalibs/sysdeps" \
     --with-include="$work/deps/include" --with-lib="$work/deps/lib"
@@ -91,7 +94,7 @@ done
 if [[ "$target" == *-linux-* ]]; then
   # Git builds mount this launcher into every RUN. Shipping it built means a
   # Host needs no C compiler or static libc of its own.
-  $CC $CFLAGS -static -o "$work/bundle/bin/source-build-guard" "$repository/assets/source-build-guard.c"
+  $CC "$CFLAGS" -static -o "$work/bundle/bin/source-build-guard" "$repository/assets/source-build-guard.c"
 fi
 install -m 644 "$work/s6-$s6_version/COPYING" "$work/bundle/licenses/s6.txt"
 install -m 644 "$work/skalibs-$skalibs_version/COPYING" "$work/bundle/licenses/skalibs.txt"

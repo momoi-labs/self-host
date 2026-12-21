@@ -1771,6 +1771,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ipconfig"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3230,10 +3239,10 @@ dependencies = [
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "rusqlite",
- "rust-embed",
  "rustls",
  "rustls-native-certs",
  "rustls-pemfile",
+ "self-host-console-assets",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3252,6 +3261,14 @@ dependencies = [
  "webauthn-authenticator-rs",
  "webauthn-rs",
  "x509-parser 0.16.0",
+]
+
+[[package]]
+name = "self-host-console-assets"
+version = "0.0.0"
+dependencies = [
+ "inventory",
+ "rust-embed",
 ]
 
 [[package]]
