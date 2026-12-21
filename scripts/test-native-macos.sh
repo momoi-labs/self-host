@@ -17,7 +17,8 @@ work=$(mktemp -d)
 cp "$binary" "$work/self-host"
 cp -R "$bundle" "$work/s6"
 # Read function definitions without running downloads, Docker, DNS or VM setup.
-source <(sed '$d' "$repository/install.sh")
+sed '$d' "$repository/install.sh" > "$work/install-lib.sh"
+source "$work/install-lib.sh"
 tmpdir="$work"
 cleanup() {
   local result=$?
