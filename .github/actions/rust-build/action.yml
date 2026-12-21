@@ -29,7 +29,7 @@ runs:
         echo "profile=$profile" >> "$GITHUB_OUTPUT"
         python3 scripts/ci-ws-cache.py key --profile "$profile" --target "$TARGET"
     - id: workspace
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ${{ env.WS_CACHE_DIR }}
         key: ws-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.env_lock_hash }}-${{ steps.keys.outputs.ws_input_hash }}
@@ -42,7 +42,6 @@ runs:
         PROFILE: ${{ steps.keys.outputs.profile }}
         LINT: ${{ inputs.lint }}
         ENV_LOCK_HASH: ${{ steps.keys.outputs.env_lock_hash }}
-        CACHE_HIT: ${{ steps.workspace.outputs.cache-hit }}
       run: |
         python3 scripts/ci-ws-cache.py reconcile --profile "$PROFILE" --target "$TARGET"
         if [[ -n "$TARGET" ]]; then
@@ -52,9 +51,19 @@ runs:
         else
           python3 scripts/ci-rust-test.py
         fi
-        if [[ "$CACHE_HIT" != true ]]; then
-          python3 scripts/ci-ws-cache.py pack --profile "$PROFILE" --target "$TARGET"
-        fi
+    - name: Pack workspace artifacts
+      if: steps.workspace.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROFILE: ${{ steps.keys.outputs.profile }}
+        ENV_LOCK_HASH: ${{ steps.keys.outputs.env_lock_hash }}
+      run: python3 scripts/ci-ws-cache.py pack --profile "$PROFILE" --target "$TARGET"
+    - uses: actions/cache/save@v4
+      if: steps.workspace.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
+      with:
+        path: ${{ env.WS_CACHE_DIR }}
+        key: ${{ steps.workspace.outputs.cache-primary-key }}
     - name: Prune intermediate object files
       if: always()
       shell: bash
