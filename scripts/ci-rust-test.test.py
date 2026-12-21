@@ -1,7 +1,7 @@
 import importlib
 import unittest
 
-ci = importlib.import_module("scripts.ci-rust-test" if __name__ != "__main__" else "ci-rust-test")
+ci = importlib.import_module("ci-rust-test")
 
 
 class Tests(unittest.TestCase):

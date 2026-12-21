@@ -9,7 +9,7 @@ from pathlib import Path
 
 MANIFESTS = ("Cargo.toml", "Cargo.lock", ".cargo/config.toml", "crates/console-assets/Cargo.toml")
 ASSETS = "crates/console-assets/src/lib.rs"
-BINARY = "crates/console-assets/bin.rs"
+BINARY = "src/main.rs"
 
 
 def sha256(path):
@@ -22,9 +22,11 @@ def sha256(path):
 
 def inputs(profile):
     paths = [Path(name) for name in (*MANIFESTS, "assets/source-build-guard.c")]
-    roots = ["src", "crates/console-assets", "console/dist"]
+    roots = ["src", "crates/console-assets"]
     if profile == "debug":
         roots.extend(["tests", "examples"])
+    else:
+        roots.append("console/dist")
     for root in roots:
         paths.extend(Path(root).rglob("*"))
     return {str(p): sha256(p) for p in sorted(set(paths)) if p.is_file() and not p.is_symlink()}
@@ -120,7 +122,7 @@ def markers(name, profile):
         if len(path.parts) == 2:
             return [name]
         return [str(p) for p in Path(path.parts[0]).glob("*.rs")]
-    if name in ("src/main.rs", "src/cli.rs") or name.startswith("src/cli/"):
+    if name == "src/cli.rs" or name.startswith("src/cli/"):
         return [BINARY]
     return ["src/lib.rs"]
 
@@ -176,14 +178,6 @@ def main():
     parser.add_argument("--target", default="")
     args = parser.parse_args()
     actions[args.action](args.profile, args.target)
-
-
-def test():
-    import runpy
-    import unittest
-
-    tests = runpy.run_path(str(Path(__file__).with_suffix(".test.py")))
-    return unittest.defaultTestLoader.loadTestsFromTestCase(tests["Tests"])
 
 
 if __name__ == "__main__":

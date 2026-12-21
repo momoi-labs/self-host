@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-cache = importlib.import_module("scripts.ci-ws-cache" if __name__ != "__main__" else "ci-ws-cache")
+cache = importlib.import_module("ci-ws-cache")
 
 
 class Tests(unittest.TestCase):
@@ -20,7 +20,8 @@ class Tests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         self.files = ["Cargo.toml", "Cargo.lock", "src/lib.rs", "src/main.rs", "src/other.rs",
-                      cache.ASSETS, cache.BINARY, "console/dist/index.html", "tests/a.rs", "tests/b.rs"]
+                      cache.ASSETS, "crates/console-assets/embedded.rs", "console/dist/index.html",
+                      "tests/a.rs", "tests/b.rs"]
         for name in self.files:
             path = Path(name)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,7 +48,7 @@ class Tests(unittest.TestCase):
         self.assertIn(f"env_lock_hash={lock}", Path("output").read_text())
         Path("src/lib.rs").touch()
         self.assertEqual(cache.keys("debug", ""), (lock, content))
-        Path("console/dist/index.html").write_text("changed")
+        Path("src/main.rs").write_text("changed")
         new_lock, new_content = cache.keys("debug", "")
         self.assertEqual(new_lock, lock)
         self.assertNotEqual(new_content, content)
@@ -55,11 +56,21 @@ class Tests(unittest.TestCase):
         Path("Cargo.lock").write_text("changed")
         self.assertNotEqual(cache.keys("debug", "")[0], lock)
 
+    def test_console_content_only_changes_the_release_key(self):
+        debug = cache.keys("debug", "")
+        release = cache.keys("release", "")
+        Path("console/dist/index.html").write_text("changed")
+        self.assertEqual(cache.keys("debug", ""), debug)
+        self.assertNotEqual(cache.keys("release", "")[1], release[1])
+
     def test_noop_restores_hardlinks_and_source_times(self):
         path = self.pack()
         cache.reconcile("debug", "")
         self.assertTrue(path.samefile(Path("cache/files") / path.relative_to("build")))
         for name in self.files:
+            if name == "console/dist/index.html":
+                self.assertGreater(Path(name).stat().st_mtime, 200)
+                continue
             self.assertEqual(Path(name).stat().st_mtime, 100)
 
     def test_console_edit_only_invalidates_the_release_binary(self):
@@ -68,7 +79,7 @@ class Tests(unittest.TestCase):
         Path("console/dist/index.html").write_text("changed")
         cache.reconcile("release", target)
         self.assertTrue(path.is_file())
-        self.assertGreater(Path(cache.BINARY).stat().st_mtime, 200)
+        self.assertGreater(Path("src/main.rs").stat().st_mtime, 200)
         for name in ("src/lib.rs", cache.ASSETS):
             self.assertEqual(Path(name).stat().st_mtime, 100)
 

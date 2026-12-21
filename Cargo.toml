@@ -3,10 +3,6 @@ name = "self-host"
 version = "0.30.0"
 edition = "2024"
 
-[[bin]]
-name = "self-host"
-path = "crates/console-assets/bin.rs"
-
 [dependencies]
 anyhow = "1"
 aws-lc-rs = "1"
@@ -75,8 +71,4 @@ debug = "line-tables-only"
 opt-level = 2
 
 [profile.release]
-opt-level = 3
 strip = "symbols"
-
-[profile.release.package.self-host-console-assets]
-opt-level = 0

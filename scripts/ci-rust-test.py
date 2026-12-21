@@ -119,8 +119,6 @@ def main():
     with ThreadPoolExecutor(max_workers=4) as pool, ThreadPoolExecutor(max_workers=2) as checks:
         if args.with_fmt:
             futures.append(checks.submit(run, "fmt", ["cargo", "fmt", "--all", "--check"]))
-            cli_fmt = ["rustfmt", "--edition", "2024", "--check", "src/main.rs"]
-            futures.append(checks.submit(run, "fmt-cli", cli_fmt))
         ok = compile_tests(packages, env, pool, futures)
         if args.with_clippy and ok:
             print("  ok Clippy (workspace compilation)")
@@ -131,7 +129,7 @@ def main():
         for future in as_completed(futures):
             name, status, elapsed, output = future.result()
             valid = True
-            if name not in ("fmt", "fmt-cli"):
+            if name != "fmt":
                 try:
                     p, f, i, valid = summarize(output)
                     passed += p
@@ -148,14 +146,6 @@ def main():
     print(f"Summary: compile={built:.2f}s total={time.monotonic() - start:.2f}s "
           f"{passed} passed, {failed} failed, {ignored} ignored")
     return 0 if ok else 1
-
-
-def test():
-    import runpy
-    import unittest
-
-    tests = runpy.run_path(str(Path(__file__).with_suffix(".test.py")))
-    return unittest.defaultTestLoader.loadTestsFromTestCase(tests["Tests"])
 
 
 if __name__ == "__main__":

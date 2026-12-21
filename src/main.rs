@@ -13,6 +13,9 @@ use self_host::store::StateStore;
 use tracing::info;
 
 mod cli;
+#[cfg(not(debug_assertions))]
+#[path = "../crates/console-assets/embedded.rs"]
+mod embedded;
 
 #[derive(Parser)]
 #[command(name = "self-host", version, about = "LAN self-host PaaS platform")]
