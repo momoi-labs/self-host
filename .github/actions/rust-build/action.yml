@@ -1,0 +1,61 @@
+name: Build Rust workspace
+description: Test on the host or build a release for the selected target
+inputs:
+  target:
+    description: Release target, empty for tests
+    default: ''
+  lint:
+    description: Check formatting and lint during compilation
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/rust-toolchain
+      with:
+        target: ${{ inputs.target }}
+        lint: ${{ inputs.lint }}
+    - uses: Swatinem/rust-cache@v2
+      with:
+        prefix-key: deps-v1-${{ inputs.target || 'debug' }}
+        cache-workspace-crates: false
+        cache-on-failure: true
+    - id: keys
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        profile=debug
+        if [[ -n "$TARGET" ]]; then profile=release; fi
+        echo "profile=$profile" >> "$GITHUB_OUTPUT"
+        python3 scripts/ci-ws-cache.py key --profile "$profile" --target "$TARGET"
+    - id: workspace
+      uses: actions/cache@v4
+      with:
+        path: ${{ env.WS_CACHE_DIR }}
+        key: ws-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.env_lock_hash }}-${{ steps.keys.outputs.ws_input_hash }}
+        restore-keys: |
+          ws-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.keys.outputs.env_lock_hash }}-
+    - name: Restore workspace artifacts and build
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        PROFILE: ${{ steps.keys.outputs.profile }}
+        LINT: ${{ inputs.lint }}
+        ENV_LOCK_HASH: ${{ steps.keys.outputs.env_lock_hash }}
+        CACHE_HIT: ${{ steps.workspace.outputs.cache-hit }}
+      run: |
+        python3 scripts/ci-ws-cache.py reconcile --profile "$PROFILE" --target "$TARGET"
+        if [[ -n "$TARGET" ]]; then
+          cargo build --release --locked --target "$TARGET"
+        elif [[ "$LINT" = true ]]; then
+          python3 scripts/ci-rust-test.py --with-fmt --with-clippy
+        else
+          python3 scripts/ci-rust-test.py
+        fi
+        if [[ "$CACHE_HIT" != true ]]; then
+          python3 scripts/ci-ws-cache.py pack --profile "$PROFILE" --target "$TARGET"
+        fi
+    - name: Prune intermediate object files
+      if: always()
+      shell: bash
+      run: rm -f target/*/build/*/out/*.o target/*/*/build/*/out/*.o

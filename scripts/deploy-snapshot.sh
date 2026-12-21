@@ -98,7 +98,7 @@ echo "building console..."
 }
 
 echo "building $target.$glibc..."
-CARGO_PROFILE_RELEASE_LTO=thin cargo zigbuild --release --locked --target "$target.$glibc" --quiet
+cargo zigbuild --release --locked --target "$target.$glibc" --quiet
 binary="target/$target/release/self-host"
 revision=$(git rev-parse --short HEAD)$(git diff --quiet HEAD || echo "-dirty")
 

@@ -7,8 +7,18 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_DEV_STRIP: symbols
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: 0
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: symbols
   CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
 
 jobs:
   release-config:
@@ -20,6 +30,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci && npm run test:release
+      - run: python3 -m unittest scripts/ci-ws-cache.test.py scripts/ci-rust-test.test.py
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: v2.20.2
@@ -33,18 +44,9 @@ jobs:
         target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
     steps:
       - uses: actions/checkout@v5
-      - name: Install Zig
-        run: |
-          case "$RUNNER_ARCH" in
-            X64) arch=x86_64 sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
-            ARM64) arch=aarch64 sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
-            *) echo "Unsupported RUNNER_ARCH: $RUNNER_ARCH" >&2; exit 1 ;;
-          esac
-          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-$arch-0.13.0.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "$sum  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-linux-$arch-0.13.0" >> "$GITHUB_PATH"
-      - run: ./scripts/release-s6.sh ${{ matrix.target }}
+      - uses: ./.github/actions/s6
+        with:
+          target: ${{ matrix.target }}
       - name: Verify static ELF executables
         env:
           TARGET: ${{ matrix.target }}
@@ -71,37 +73,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # The console ships inside the binary, so it is built before cargo is.
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/console
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: console/package-lock.json
-      - run: npm ci && npm test && npm run build
-        working-directory: console
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - run: cargo fmt --check
-      - run: cargo test --no-fail-fast
-      - run: cargo clippy -- -D warnings
+          test: 'true'
+      - uses: ./.github/actions/rust-build
+        with:
+          lint: 'true'
 
   # Native supervision is validated on a disposable Apple Silicon runner.
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
-      # The console ships inside the binary, so it is built before cargo is.
-      - uses: actions/setup-node@v5
+      - uses: ./.github/actions/console
+      - uses: ./.github/actions/rust-build
+      - uses: ./.github/actions/s6
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: console/package-lock.json
-      - run: npm ci && npm run build
-        working-directory: console
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-      - run: cargo test --no-fail-fast
-      - run: cargo build
-      - name: Build and exercise macOS native supervision
+          target: aarch64-apple-darwin
+      - name: Exercise macOS native supervision
         run: |
-          ./scripts/release-s6.sh aarch64-apple-darwin
           SELF_HOST_NATIVE_TEST=1 bash scripts/test-native-macos.sh \
             target/debug/self-host target/aarch64-apple-darwin/release/s6

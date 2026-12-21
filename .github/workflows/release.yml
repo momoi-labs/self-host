@@ -41,11 +41,29 @@ env:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       partial: ${{ steps.plan.outputs.partial }}
     steps:
+      - uses: actions/checkout@v5
+        if: env.VERSION != 'snapshot'
+        with:
+          ref: ${{ env.VERSION }}
+      - uses: actions/setup-node@v5
+        if: env.VERSION != 'snapshot'
+        with:
+          node-version: 24
+      - name: Check release version
+        if: env.VERSION != 'snapshot'
+        run: |
+          if [[ ! -f scripts/release-cargo.sh ]]; then
+            echo "This tag predates parallel artifact packaging. Re-run its original release run instead."
+            exit 1
+          fi
+          node scripts/release-version.mjs check "${VERSION#v}"
+
       - id: plan
         env:
           TARGETS: ${{ inputs.targets || 'all' }}
@@ -53,7 +71,7 @@ jobs:
           all='[
             {"os": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
             {"os": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"},
-            {"os": "macos-15-intel", "target": "x86_64-apple-darwin"},
+            {"os": "macos-latest", "target": "x86_64-apple-darwin"},
             {"os": "macos-latest", "target": "aarch64-apple-darwin"}
           ]'
           if [[ "$TARGETS" == all ]]; then
@@ -84,53 +102,32 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
-      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ env.VERSION == 'snapshot' && github.sha || env.VERSION }}
 
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: console/package-lock.json
+      - name: Set the macOS deployment target
+        if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=13.0" >> "$GITHUB_ENV"
 
-      - name: Check release version
-        if: env.VERSION != 'snapshot'
+      - name: Ensure Rosetta for Intel s6
+        if: matrix.target == 'x86_64-apple-darwin'
         run: |
-          if [[ ! -f scripts/release-cargo.sh ]]; then
-            echo "This tag predates parallel artifact packaging. Re-run its original release run instead."
-            exit 1
+          if ! arch -x86_64 /usr/bin/true; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+            arch -x86_64 /usr/bin/true
           fi
-          node scripts/release-version.mjs check "${VERSION#v}"
 
-      - run: npm ci && npm run build
-        working-directory: console
-
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: ./.github/actions/console
+      - uses: ./.github/actions/rust-build
         with:
-          toolchain: stable
           target: ${{ matrix.target }}
-          cache-key: release-${{ matrix.target }}
-
-      - name: Install Zig
-        if: runner.os == 'Linux'
-        run: |
-          case "$RUNNER_ARCH" in
-            X64) arch=x86_64 sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
-            ARM64) arch=aarch64 sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
-            *) echo "Unsupported RUNNER_ARCH: $RUNNER_ARCH" >&2; exit 1 ;;
-          esac
-          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-$arch-0.13.0.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
-          echo "$sum  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
-          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-linux-$arch-0.13.0" >> "$GITHUB_PATH"
-
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Build bundled s6
-        run: ./scripts/release-s6.sh ${{ matrix.target }}
+      - uses: ./.github/actions/s6
+        with:
+          target: ${{ matrix.target }}
 
       # Tar preserves the executable mode when transferring between runners.
       - name: Pack build artifacts
@@ -186,10 +183,7 @@ jobs:
 
       # GoReleaser's Rust builder still prepares target metadata. The tool hook
       # imports the matrix artifacts, so this job needs no Zig or compilation.
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: stable
-          cache: false
+      - uses: ./.github/actions/rust-toolchain
 
       - uses: goreleaser/goreleaser-action@v7
         if: needs.plan.outputs.partial != 'true'

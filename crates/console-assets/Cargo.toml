@@ -1,0 +1,9 @@
+[package]
+name = "self-host-console-assets"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rust-embed = "8"
+inventory = "0.3"

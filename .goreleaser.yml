@@ -8,8 +8,6 @@ builds:
     tool: '{{ if index .Env "SELF_HOST_PREBUILT_DIR" }}./scripts/release-cargo.sh{{ else }}cargo{{ end }}'
     binary: self-host
     flags: [--release, --locked]
-    env:
-      - CARGO_PROFILE_RELEASE_LTO=thin
     hooks:
       pre: ./scripts/release-s6.sh {{ .Target }}
     targets:
@@ -21,8 +19,6 @@ builds:
     command: build
     binary: self-host
     flags: [--release, --locked]
-    env:
-      - CARGO_PROFILE_RELEASE_LTO=thin
     hooks:
       pre: ./scripts/release-s6.sh {{ .Target }}
     targets:

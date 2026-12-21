@@ -1,0 +1,39 @@
+name: Prepare s6
+description: Restore the supervision bundle or build it for the release target
+inputs:
+  target:
+    description: Rust target
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: bundle
+      uses: actions/cache@v4
+      with:
+        path: target/${{ inputs.target }}/release/s6
+        key: s6-v1-${{ inputs.target }}-${{ env.SELF_HOST_S6_PREFIX || (runner.os == 'Linux' && '/usr/libexec/self-host/s6' || '/Library/PrivilegedHelperTools/dev.momoi.self-host.s6') }}-${{ hashFiles('scripts/release-s6.sh', 'scripts/patches/**', 'assets/source-build-guard.c') }}
+    - id: zig
+      if: runner.os == 'Linux' && steps.bundle.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/zig.tar.xz
+        key: zig-linux-${{ runner.arch }}-0.13.0
+    - if: runner.os == 'Linux' && steps.bundle.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        case "$RUNNER_ARCH" in
+          X64) arch=x86_64 sum=d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea ;;
+          ARM64) arch=aarch64 sum=041ac42323837eb5624068acd8b00cd5777dac4cf91179e8dad7a7e90dd0c556 ;;
+          *) echo "Unsupported RUNNER_ARCH: $RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        if [[ ! -f "$RUNNER_TEMP/zig.tar.xz" ]]; then
+          curl -fsSL "https://ziglang.org/download/0.13.0/zig-linux-$arch-0.13.0.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+        fi
+        echo "$sum  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check
+        tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/zig-linux-$arch-0.13.0" >> "$GITHUB_PATH"
+    - if: steps.bundle.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: ./scripts/release-s6.sh "$TARGET"

@@ -1,3 +1,7 @@
+#[cfg(all(test, not(debug_assertions)))]
+#[path = "../crates/console-assets/embedded.rs"]
+mod embedded;
+
 use axum::{
     Router,
     body::Body,
@@ -5,17 +9,7 @@ use axum::{
     response::Response,
     routing::get,
 };
-use rust_embed::RustEmbed;
-
-/// Embedded console assets (production).
-///
-/// The console is a built artifact now: `console/` holds the sources and
-/// `npm run build` renders them into `console/dist/`, which is what ships
-/// inside the binary. In debug builds the same directory is read from disk,
-/// so `vite build --watch` beside `cargo run` still reloads.
-#[derive(RustEmbed)]
-#[folder = "console/dist/"]
-struct ConsoleAssets;
+use self_host_console_assets as assets;
 
 /// Serves the login page at `/console`.
 async fn login_page() -> Response<Body> {
@@ -36,7 +30,7 @@ async fn static_asset(axum::extract::Path(path): axum::extract::Path<String>) ->
     // cannot be kept by hand any more. What is embedded is the allowlist: a
     // path the build did not produce is not served, which also settles
     // traversal — `..` is not a file the build emits.
-    if !ConsoleAssets::iter().any(|asset| asset == path) {
+    if !assets::contains(path) {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::empty())
@@ -65,7 +59,7 @@ fn serve_asset(path: &str, content_type: &str) -> Response<Body> {
     }
 
     // In release builds (or debug fallback), use embedded assets.
-    match ConsoleAssets::get(path) {
+    match assets::get(path) {
         Some(file) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type)
@@ -80,7 +74,7 @@ fn serve_asset(path: &str, content_type: &str) -> Response<Body> {
                     "no-cache"
                 },
             )
-            .body(Body::from(file.data))
+            .body(Body::from(file))
             .unwrap(),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -263,9 +257,7 @@ mod tests {
     /// rather than repeating a list that would rot at the next `npm run build`.
     #[tokio::test]
     async fn serves_every_built_asset() {
-        let assets: Vec<String> = <super::ConsoleAssets as rust_embed::RustEmbed>::iter()
-            .map(|asset| asset.to_string())
-            .collect();
+        let assets: Vec<_> = super::assets::iter().collect();
 
         assert!(
             assets.iter().any(|asset| asset.ends_with(".js")),

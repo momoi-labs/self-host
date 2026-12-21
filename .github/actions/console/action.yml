@@ -1,0 +1,48 @@
+name: Prepare console
+description: Restore the Vite bundle or build it with Node 24
+inputs:
+  test:
+    description: Always run the console tests
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      run: |
+        label=$(git describe --tags --exact-match --match 'v*' HEAD 2>/dev/null || git rev-parse --short=7 HEAD)
+        echo "label=$label" >> "$GITHUB_OUTPUT"
+        echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+    - id: dist
+      uses: actions/cache@v4
+      with:
+        path: console/dist
+        key: console-v1-${{ steps.version.outputs.label }}-${{ hashFiles('console/*.html', 'console/package*.json', 'console/tsconfig*.json', 'console/vite.config.ts', 'console/src/**', 'console/public/**') }}
+    - if: inputs.test == 'true' || steps.dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.tool_cache }}/node/24.*
+        key: node24-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.week }}
+    - if: inputs.test == 'true' || steps.dist.outputs.cache-hit != 'true'
+      uses: actions/setup-node@v5
+      with:
+        node-version: 24
+        package-manager-cache: false
+    - id: modules
+      if: inputs.test == 'true' || steps.dist.outputs.cache-hit != 'true'
+      uses: actions/cache@v4
+      with:
+        path: console/node_modules
+        key: console-modules-node24-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('console/package*.json') }}
+    - if: (inputs.test == 'true' || steps.dist.outputs.cache-hit != 'true') && steps.modules.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: console
+      run: npm ci --no-audit --no-fund
+    - if: inputs.test == 'true'
+      shell: bash
+      working-directory: console
+      run: npm test
+    - if: steps.dist.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: console
+      run: npm run build
